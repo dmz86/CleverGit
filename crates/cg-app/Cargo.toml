@@ -1,0 +1,35 @@
+[package]
+name = "cg-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "clevergit"
+path = "src/main.rs"
+
+[features]
+default = []
+demo = ["cg-git/demo", "cg-providers/demo"]
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui_extras.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+rfd.workspace = true
+notify.workspace = true
+pollster.workspace = true
+cg-core.workspace = true
+cg-git.workspace = true
+cg-graph.workspace = true
+cg-diff.workspace = true
+cg-providers.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

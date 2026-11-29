@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cg-core",
+    "crates/cg-git",
+    "crates/cg-graph",
+    "crates/cg-diff",
+    "crates/cg-providers",
+    "crates/cg-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["CleverGit Contributors"]
+license = "MIT"
+description = "CleverGit — Next-generation cross-platform Git client inspired by SmartGit 26.1, written in Rust"
+
+[workspace.dependencies]
+anyhow = "1.0"
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+regex = "1.11"
+similar = { version = "2.6", features = ["inline"] }
+dirs = "6.0"
+ureq = { version = "2.12", features = ["json"] }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "persistence"] }
+egui = "0.31"
+egui_extras = { version = "0.31", features = ["all_loaders"] }
+rfd = "0.15"
+keyring = "4.2"
+getrandom = "0.2"
+open = "5.4"
+tempfile = "3.27"
+notify = "9.0"
+pollster = "0.4"
+sys-locale = "0.3"
+
+cg-core = { path = "crates/cg-core" }
+cg-git = { path = "crates/cg-git" }
+cg-graph = { path = "crates/cg-graph" }
+cg-diff = { path = "crates/cg-diff" }
+cg-providers = { path = "crates/cg-providers" }

@@ -1,0 +1,15 @@
+[package]
+name = "cg-diff"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+similar.workspace = true
+cg-core.workspace = true
+cg-git.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,31 @@
+[workspace]
+
+[package]
+name = "clevergit-e2e-tests"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Independent opaque-box E2E test suite (Tiers 1-4) for CleverGit 2.0"
+
+[features]
+default = ["all_milestones"]
+# Progressive Milestone Contract gates for brand-new M2/M4/M5 APIs
+m2_contracts = []
+m4_contracts = []
+m5_contracts = []
+all_milestones = ["m2_contracts", "m4_contracts", "m5_contracts"]
+
+[dependencies]
+anyhow = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+regex = "1.11"
+tempfile = "3"
+ureq = { version = "2.12", features = ["json"] }
+png = "0.17"
+
+cg-core = { path = "../crates/cg-core" }
+cg-git = { path = "../crates/cg-git" }
+cg-diff = { path = "../crates/cg-diff" }
+cg-graph = { path = "../crates/cg-graph" }
+cg-providers = { path = "../crates/cg-providers" }

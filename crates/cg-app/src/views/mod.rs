@@ -1,0 +1,9 @@
+pub(crate) mod conflict_solver;
+pub(crate) mod deepgit;
+pub(crate) mod deepgit_blame;
+pub(crate) mod deepgit_origin;
+pub(crate) mod hosting_prs;
+pub(crate) mod log_graph;
+pub(crate) mod sidebar;
+pub(crate) mod standard_window;
+pub(crate) mod workspace;

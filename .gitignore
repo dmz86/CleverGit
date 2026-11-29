@@ -1,0 +1,23 @@
+# Rust / Cargo build artifacts
+/target/
+/e2e-tests/target/
+**/*.rs.bk
+
+# Secrets & local environment files
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.jks
+*credentials*.json
+
+# Local internal test notes
+/TEST_INFRA.md
+/TEST_READY.md
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
