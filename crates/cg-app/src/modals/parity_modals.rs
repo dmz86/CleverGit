@@ -1,10 +1,11 @@
 use cg_core::FeatureFinishMode;
 use cg_git::GraphCommitDropAction;
-use eframe::egui::{self, Align, CornerRadius, Layout, RichText, Stroke};
+use eframe::egui::{self, CornerRadius, RichText, Stroke};
 
 use crate::app::CleverGitApp;
+use crate::modals::{DetachedDialogSpec, dialog_frame_colors, show_detached_dialog};
 use crate::theme::palette::to_color32;
-use crate::worker::parity_jobs::{LfsActionKind, ParityJobOp};
+use crate::worker::parity_jobs::ParityJobOp;
 
 impl CleverGitApp {
     /// Render all CleverGit 2.1 SmartGit Parity modals (Feature Flow, Git LFS, Gerrit,
@@ -44,28 +45,39 @@ impl CleverGitApp {
         let mut open = self.parity.feature_flow_open;
         let current_branch = self.snapshot.head_branch.clone();
         let mut pending_op: Option<(&'static str, ParityJobOp)> = None;
+        let colors = dialog_frame_colors(&self.palette);
 
-        egui::Window::new(tr.ff_title)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(480.0)
-            .open(&mut open)
-            .show(ctx, |ui| {
+        show_detached_dialog(
+            ctx,
+            colors,
+            DetachedDialogSpec {
+                id: "cg_feature_flow_modal",
+                title: tr.ff_title,
+                default_size: [520.0, 360.0],
+                min_size: [420.0, 280.0],
+                embedded_max_size: None,
+                resizable: true,
+                show_close_x: true,
+            },
+            &mut open,
+            |vp_ctx, ui| {
+                self.render_modal_inline_error_strip(ui);
                 ui.label(
                     RichText::new("Guided feature workflow: Start -> Integrate (rebase trunk) -> Finish Atomic.")
                         .small()
                         .color(to_color32(self.palette.text_muted)),
                 );
                 ui.separator();
-                self.render_feature_flow_config_and_start(ui, ctx, &mut pending_op);
+                self.render_feature_flow_config_and_start(ui, vp_ctx, &mut pending_op);
                 ui.separator();
                 self.render_feature_flow_integrate_and_finish(
                     ui,
-                    ctx,
+                    vp_ctx,
                     &current_branch,
                     &mut pending_op,
                 );
-            });
+            },
+        );
 
         self.parity.feature_flow_open = open;
         if let Some((lbl, op)) = pending_op {
@@ -235,146 +247,28 @@ impl CleverGitApp {
         });
     }
 
-    fn render_lfs_manager_modal(&mut self, ctx: &egui::Context) {
-        let tr = self.config.i18n();
-        let mut open = self.parity.lfs_modal_open;
-        let status = self
-            .parity
-            .lfs_remote_status
-            .clone()
-            .unwrap_or_else(|| self.snapshot.lfs_status.clone());
-        let mut pending_kind: Option<(&'static str, LfsActionKind)> = None;
-
-        egui::Window::new(tr.lfs_title)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(540.0)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let ver_txt = if status.installed {
-                        format!("Installed: {}", status.version)
-                    } else {
-                        "git-lfs CLI not detected or not initialized in this repo".to_string()
-                    };
-                    ui.label(RichText::new(ver_txt).small());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button(tr.lfs_pull_btn).clicked() {
-                            pending_kind = Some((tr.lfs_pull_btn, LfsActionKind::Pull));
-                        }
-                        if ui.small_button("LFS Fetch").clicked() {
-                            pending_kind = Some(("LFS Fetch", LfsActionKind::Fetch));
-                        }
-                        if ui.small_button(tr.lfs_install_btn).clicked() {
-                            pending_kind = Some((tr.lfs_install_btn, LfsActionKind::Install));
-                        }
-                    });
-                });
-
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label("Track Pattern (.gitattributes):");
-                    ui.text_edit_singleline(&mut self.parity.lfs_track_pattern_buf);
-                    if ui.button(tr.lfs_track_btn).clicked()
-                        && !self.parity.lfs_track_pattern_buf.trim().is_empty()
-                    {
-                        pending_kind = Some((
-                            tr.lfs_track_btn,
-                            LfsActionKind::Track(self.parity.lfs_track_pattern_buf.trim().to_string()),
-                        ));
-                    }
-                });
-
-                if !status.tracked_patterns.is_empty() {
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        for pat in &status.tracked_patterns {
-                            ui.label(RichText::new(pat).monospace().small());
-                            if ui.small_button("Untrack").clicked() {
-                                pending_kind =
-                                    Some(("Untrack", LfsActionKind::Untrack(pat.clone())));
-                            }
-                        }
-                    });
-                }
-
-                ui.separator();
-                ui.label(
-                    RichText::new(format!("Tracked LFS Files ({})", status.tracked_files.len()))
-                        .strong(),
-                );
-                egui::ScrollArea::vertical()
-                    .id_salt("lfs_files_scroll")
-                    .max_height(130.0)
-                    .show(ui, |ui| {
-                        if status.tracked_files.is_empty() {
-                            ui.label(
-                                RichText::new("No LFS files tracked yet.")
-                                    .small()
-                                    .color(to_color32(self.palette.text_muted)),
-                            );
-                        }
-                        for (i, f) in status.tracked_files.iter().enumerate() {
-                            ui.push_id(("lfs_f", i), |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(f).monospace().small());
-                                    if let Some(owner) = status.lock_owner(f) {
-                                        ui.label(
-                                            RichText::new(format!("[Locked by {owner}]"))
-                                                .small()
-                                                .color(to_color32(self.palette.accent_amber)),
-                                        );
-                                        if ui.small_button(tr.lfs_unlock_btn).clicked() {
-                                            pending_kind = Some((
-                                                tr.lfs_unlock_btn,
-                                                LfsActionKind::Unlock(f.clone(), false),
-                                            ));
-                                        }
-                                    } else if ui.small_button(tr.lfs_lock_btn).clicked() {
-                                        pending_kind = Some((
-                                            tr.lfs_lock_btn,
-                                            LfsActionKind::Lock(f.clone()),
-                                        ));
-                                    }
-                                });
-                            });
-                        }
-                    });
-
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label("Lock Path:");
-                    ui.text_edit_singleline(&mut self.parity.lfs_lock_path_buf);
-                    if ui.button(tr.lfs_lock_btn).clicked()
-                        && !self.parity.lfs_lock_path_buf.trim().is_empty()
-                    {
-                        pending_kind = Some((
-                            tr.lfs_lock_btn,
-                            LfsActionKind::Lock(self.parity.lfs_lock_path_buf.trim().to_string()),
-                        ));
-                    }
-                });
-            });
-
-        self.parity.lfs_modal_open = open;
-        if let Some((lbl, kind)) = pending_kind
-            && let Some(repo) = self.config.active_repo_path.clone()
-        {
-            self.dispatch_parity_job(ctx, lbl, ParityJobOp::LfsCommand { repo, kind });
-        }
-    }
-
     fn render_gerrit_push_modal(&mut self, ctx: &egui::Context) {
         let tr = self.config.i18n();
         let mut open = self.parity.gerrit_modal_open;
         let mut trigger_push = false;
+        let mut cancel_clicked = false;
+        let colors = dialog_frame_colors(&self.palette);
 
-        egui::Window::new(tr.gerrit_title)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(420.0)
-            .open(&mut open)
-            .show(ctx, |ui| {
+        show_detached_dialog(
+            ctx,
+            colors,
+            DetachedDialogSpec {
+                id: "cg_gerrit_push_modal",
+                title: tr.gerrit_title,
+                default_size: [450.0, 280.0],
+                min_size: [360.0, 230.0],
+                embedded_max_size: None,
+                resizable: true,
+                show_close_x: true,
+            },
+            &mut open,
+            |_vp_ctx, ui| {
+                self.render_modal_inline_error_strip(ui);
                 ui.horizontal(|ui| {
                     ui.label("Remote:");
                     ui.text_edit_singleline(&mut self.parity.gerrit_remote);
@@ -398,12 +292,13 @@ impl CleverGitApp {
                         trigger_push = true;
                     }
                     if ui.button(tr.clone_btn_cancel).clicked() {
-                        self.parity.gerrit_modal_open = false;
+                        cancel_clicked = true;
                     }
                 });
-            });
+            },
+        );
 
-        if !open {
+        if !open || cancel_clicked {
             self.parity.gerrit_modal_open = false;
         }
         if trigger_push && let Some(repo) = self.config.active_repo_path.clone() {
@@ -442,13 +337,24 @@ impl CleverGitApp {
         let src_short: String = src.chars().take(7).collect();
         let dst_short: String = dst.chars().take(7).collect();
         let mut chosen: Option<GraphCommitDropAction> = None;
+        let mut open = true;
         let mut cancel = false;
+        let colors = dialog_frame_colors(&self.palette);
 
-        egui::Window::new(tr.log_dnd_title)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(340.0)
-            .show(ctx, |ui| {
+        show_detached_dialog(
+            ctx,
+            colors,
+            DetachedDialogSpec {
+                id: "cg_commit_dnd_modal",
+                title: tr.log_dnd_title,
+                default_size: [380.0, 280.0],
+                min_size: [320.0, 240.0],
+                embedded_max_size: None,
+                resizable: false,
+                show_close_x: true,
+            },
+            &mut open,
+            |_vp_ctx, ui| {
                 ui.label(
                     RichText::new(format!("Commit {src_short}  ->  Target {dst_short}"))
                         .monospace()
@@ -470,9 +376,10 @@ impl CleverGitApp {
                 if ui.button(tr.clone_btn_cancel).clicked() {
                     cancel = true;
                 }
-            });
+            },
+        );
 
-        if cancel {
+        if cancel || !open {
             self.parity.pending_commit_drop = None;
         } else if let Some(action) = chosen {
             self.parity.pending_commit_drop = None;
@@ -495,15 +402,27 @@ impl CleverGitApp {
         let tr = self.config.i18n();
         let mut open = self.parity.reword_modal_open;
         let mut save = false;
+        let mut cancel_clicked = false;
         let short_oid: String = self.parity.reword_target_oid.chars().take(8).collect();
         let is_signed = self.parity.reword_target_is_signed;
+        let title = format!("{} ({short_oid})", tr.log_ctx_reword_commit);
+        let colors = dialog_frame_colors(&self.palette);
 
-        egui::Window::new(format!("{} ({short_oid})", tr.log_ctx_reword_commit))
-            .collapsible(false)
-            .resizable(true)
-            .default_width(460.0)
-            .open(&mut open)
-            .show(ctx, |ui| {
+        show_detached_dialog(
+            ctx,
+            colors,
+            DetachedDialogSpec {
+                id: "cg_non_head_reword_modal",
+                title: &title,
+                default_size: [480.0, 260.0],
+                min_size: [380.0, 210.0],
+                embedded_max_size: None,
+                resizable: true,
+                show_close_x: true,
+            },
+            &mut open,
+            |_vp_ctx, ui| {
+                self.render_modal_inline_error_strip(ui);
                 if is_signed {
                     let amber = to_color32(self.palette.accent_amber);
                     egui::Frame::NONE
@@ -532,12 +451,13 @@ impl CleverGitApp {
                         save = true;
                     }
                     if ui.button(tr.clone_btn_cancel).clicked() {
-                        self.parity.reword_modal_open = false;
+                        cancel_clicked = true;
                     }
                 });
-            });
+            },
+        );
 
-        if !open {
+        if !open || cancel_clicked {
             self.parity.reword_modal_open = false;
         }
         if save && let Some(repo) = self.config.active_repo_path.clone() {
@@ -556,13 +476,22 @@ impl CleverGitApp {
         let tr = self.config.i18n();
         let mut open = self.parity.jira_picker_open;
         let mut picked_msg: Option<String> = None;
+        let colors = dialog_frame_colors(&self.palette);
 
-        egui::Window::new(tr.commit_jira_pick)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(500.0)
-            .open(&mut open)
-            .show(ctx, |ui| {
+        show_detached_dialog(
+            ctx,
+            colors,
+            DetachedDialogSpec {
+                id: "cg_jira_picker_modal",
+                title: tr.commit_jira_pick,
+                default_size: [540.0, 360.0],
+                min_size: [400.0, 240.0],
+                embedded_max_size: None,
+                resizable: true,
+                show_close_x: true,
+            },
+            &mut open,
+            |_vp_ctx, ui| {
                 if self.parity.jira_loading {
                     ui.horizontal(|ui| {
                         ui.spinner();
@@ -601,7 +530,8 @@ impl CleverGitApp {
                             }
                         });
                 }
-            });
+            },
+        );
 
         self.parity.jira_picker_open = open;
         if let Some(msg) = picked_msg {
@@ -614,14 +544,24 @@ impl CleverGitApp {
         let tr = self.config.i18n();
         let mut open = self.parity.jira_resolve_modal_open;
         let mut trigger_resolve = false;
+        let mut cancel_clicked = false;
         let keys = self.parity.jira_resolve_candidates.clone();
+        let colors = dialog_frame_colors(&self.palette);
 
-        egui::Window::new(tr.jira_resolve_prompt_title)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(400.0)
-            .open(&mut open)
-            .show(ctx, |ui| {
+        show_detached_dialog(
+            ctx,
+            colors,
+            DetachedDialogSpec {
+                id: "cg_jira_resolve_modal",
+                title: tr.jira_resolve_prompt_title,
+                default_size: [440.0, 190.0],
+                min_size: [340.0, 160.0],
+                embedded_max_size: None,
+                resizable: false,
+                show_close_x: true,
+            },
+            &mut open,
+            |_vp_ctx, ui| {
                 ui.label("Pushed commits referenced the following Jira issue(s):");
                 ui.add_space(4.0);
                 ui.label(RichText::new(keys.join(", ")).monospace().strong());
@@ -631,12 +571,13 @@ impl CleverGitApp {
                         trigger_resolve = true;
                     }
                     if ui.button(tr.clone_btn_cancel).clicked() {
-                        self.parity.jira_resolve_modal_open = false;
+                        cancel_clicked = true;
                     }
                 });
-            });
+            },
+        );
 
-        if !open {
+        if !open || cancel_clicked {
             self.parity.jira_resolve_modal_open = false;
         }
         if trigger_resolve {

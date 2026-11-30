@@ -4,12 +4,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 
 pub(crate) const MAX_PAGES: usize = 20;
+const MAX_SAME_ORIGIN_REDIRECTS: usize = 5;
 
 static SHARED_HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 
 pub(crate) fn shared_http_agent() -> &'static ureq::Agent {
     SHARED_HTTP_AGENT.get_or_init(|| {
         ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_connect(Duration::from_secs(5))
             .timeout_read(Duration::from_secs(15))
             .timeout_write(Duration::from_secs(10))
@@ -25,12 +27,16 @@ pub(crate) fn now_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
+pub(crate) fn redact_secrets(text: &str, secrets: &[&str]) -> String {
+    cg_git::redact_secrets(text, secrets)
+}
+
 pub(crate) fn redact_secret(text: &str, secret: &str) -> String {
     let trimmed = secret.trim();
     if trimmed.is_empty() {
-        cg_git::redact_secrets(text, &[])
+        redact_secrets(text, &[])
     } else {
-        cg_git::redact_secrets(text, &[trimmed])
+        redact_secrets(text, &[trimmed])
     }
 }
 
@@ -44,6 +50,16 @@ pub(crate) enum AuthHeader<'a> {
 }
 
 impl<'a> AuthHeader<'a> {
+    pub(crate) fn secret_value(&self) -> Option<&'a str> {
+        match self {
+            Self::None => None,
+            Self::Bearer(tok) | Self::Token(tok) | Self::PrivateToken(tok) | Self::Basic(tok) => {
+                let t = tok.trim();
+                if t.is_empty() { None } else { Some(t) }
+            }
+        }
+    }
+
     fn apply(&self, req: ureq::Request) -> ureq::Request {
         match self {
             Self::None => req,
@@ -55,10 +71,41 @@ impl<'a> AuthHeader<'a> {
     }
 }
 
-pub(crate) fn map_ureq_error(provider: &str, err: ureq::Error, secret: &str) -> anyhow::Error {
+#[derive(Debug, Clone)]
+pub struct HttpStatusError {
+    pub provider: String,
+    pub status: u16,
+    pub message: String,
+}
+
+impl std::fmt::Display for HttpStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for HttpStatusError {}
+
+fn status_err(provider: &str, status: u16, message: String) -> anyhow::Error {
+    anyhow::Error::new(HttpStatusError {
+        provider: provider.to_string(),
+        status,
+        message,
+    })
+}
+
+pub(crate) fn map_ureq_error_secrets(
+    provider: &str,
+    err: ureq::Error,
+    secrets: &[&str],
+) -> anyhow::Error {
     match err {
-        ureq::Error::Status(401, _) => anyhow::anyhow!(
-            "401 Unauthorized on {provider}: token expired or invalid. Refresh OAuth2 session or re-authenticate."
+        ureq::Error::Status(401, _) => status_err(
+            provider,
+            401,
+            format!(
+                "401 Unauthorized on {provider}: token expired or invalid. Refresh OAuth2 session or re-authenticate."
+            ),
         ),
         ureq::Error::Status(403, resp) => {
             let is_zero_remaining = resp.header("x-ratelimit-remaining") == Some("0");
@@ -67,22 +114,34 @@ pub(crate) fn map_ureq_error(provider: &str, err: ureq::Error, secret: &str) -> 
                 .or_else(|| resp.header("x-ratelimit-reset"))
                 .map(str::to_string);
             let body = resp.into_string().unwrap_or_default();
-            let short = redact_secret(&body.chars().take(160).collect::<String>(), secret);
+            let short: String = redact_secrets(&body, secrets).chars().take(160).collect();
             if is_zero_remaining || retry_after.is_some() {
                 let reset_info = retry_after.unwrap_or_else(|| "unknown".to_string());
-                anyhow::anyhow!(
-                    "403 Rate limit exceeded on {provider} (retry/reset: {reset_info}): {short}"
+                status_err(
+                    provider,
+                    403,
+                    format!(
+                        "403 Rate limit exceeded on {provider} (retry/reset: {reset_info}): {short}"
+                    ),
                 )
             } else {
-                anyhow::anyhow!(
-                    "403 Forbidden on {provider}: insufficient token scopes/permissions — {short}"
+                status_err(
+                    provider,
+                    403,
+                    format!(
+                        "403 Forbidden on {provider}: insufficient token scopes/permissions — {short}"
+                    ),
                 )
             }
         }
         ureq::Error::Status(404, resp) => {
             let body = resp.into_string().unwrap_or_default();
-            let short = redact_secret(&body.chars().take(160).collect::<String>(), secret);
-            anyhow::anyhow!("404 Not Found on {provider}: endpoint or repository not found ({short})")
+            let short: String = redact_secrets(&body, secrets).chars().take(160).collect();
+            status_err(
+                provider,
+                404,
+                format!("404 Not Found on {provider}: endpoint or repository not found ({short})"),
+            )
         }
         ureq::Error::Status(429, resp) => {
             let retry = resp
@@ -91,21 +150,92 @@ pub(crate) fn map_ureq_error(provider: &str, err: ureq::Error, secret: &str) -> 
                 .unwrap_or("shortly")
                 .to_string();
             let body = resp.into_string().unwrap_or_default();
-            let short = redact_secret(&body.chars().take(120).collect::<String>(), secret);
-            anyhow::anyhow!(
-                "429 Too Many Requests on {provider}: rate limit exceeded (retry after {retry}) {short}"
+            let short: String = redact_secrets(&body, secrets).chars().take(120).collect();
+            status_err(
+                provider,
+                429,
+                format!(
+                    "429 Too Many Requests on {provider}: rate limit exceeded (retry after {retry}) {short}"
+                ),
             )
         }
+        ureq::Error::Status(code @ 300..=399, _) => status_err(
+            provider,
+            code,
+            format!("{provider} API HTTP {code}: cross-origin or disallowed redirect blocked"),
+        ),
         ureq::Error::Status(code, resp) => {
             let body = resp.into_string().unwrap_or_default();
-            let short = redact_secret(&body.chars().take(160).collect::<String>(), secret);
-            anyhow::anyhow!("{provider} API HTTP {code}: {short}")
+            let short: String = redact_secrets(&body, secrets).chars().take(160).collect();
+            status_err(provider, code, format!("{provider} API HTTP {code}: {short}"))
         }
         ureq::Error::Transport(t) => {
-            let detail = redact_secret(&t.to_string(), secret);
+            let detail = redact_secrets(&t.to_string(), secrets);
             anyhow::anyhow!("{provider} network error: {detail}")
         }
     }
+}
+
+pub(crate) fn map_ureq_error(provider: &str, err: ureq::Error, secret: &str) -> anyhow::Error {
+    if secret.trim().is_empty() {
+        map_ureq_error_secrets(provider, err, &[])
+    } else {
+        map_ureq_error_secrets(provider, err, &[secret])
+    }
+}
+
+pub(crate) fn parse_http_origin(url: &str) -> Option<(String, String, u16)> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') {
+        return None;
+    }
+    let (scheme_raw, after_scheme) = trimmed.split_once("://")?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host_raw, port_opt) = if authority.starts_with('[') {
+        let end_bracket = authority.find(']')?;
+        let host_part = &authority[..=end_bracket];
+        let rest = &authority[end_bracket + 1..];
+        if rest.is_empty() {
+            (host_part, None)
+        } else if let Some(p) = rest.strip_prefix(':') {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (host_part, Some(p))
+        } else {
+            return None;
+        }
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.contains(':') || p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+    let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host == "[]" {
+        return None;
+    }
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let port = match port_opt {
+        Some(p) => {
+            let parsed = p.parse::<u16>().ok()?;
+            if parsed == 0 {
+                return None;
+            }
+            parsed
+        }
+        None => default_port,
+    };
+    Some((scheme, host, port))
 }
 
 pub(crate) fn send_request_raw(
@@ -116,19 +246,51 @@ pub(crate) fn send_request_raw(
     json_body: Option<&serde_json::Value>,
     timeout_secs: u64,
 ) -> std::result::Result<ureq::Response, Box<ureq::Error>> {
-    let mut req = shared_http_agent()
-        .request(method, url)
-        .timeout(Duration::from_secs(timeout_secs));
-    if let Some(acc) = accept {
-        req = req.set("Accept", acc);
+    let mut cur_method = method;
+    let mut cur_url = url.to_string();
+    let mut cur_body = json_body;
+
+    for hop in 0..=MAX_SAME_ORIGIN_REDIRECTS {
+        let mut req = shared_http_agent()
+            .request(cur_method, &cur_url)
+            .timeout(Duration::from_secs(timeout_secs));
+        if let Some(acc) = accept {
+            req = req.set("Accept", acc);
+        }
+        req = auth.apply(req);
+        let res = if let Some(body) = cur_body {
+            req.send_json(body.clone())
+        } else {
+            req.call()
+        };
+        let resp = res.map_err(Box::new)?;
+        let status = resp.status();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hop < MAX_SAME_ORIGIN_REDIRECTS
+                && let Some(loc) = resp.header("location")
+                && let Some(next_url) = resolve_relative_url(&cur_url, loc)
+                && let Some((scheme, _, _)) = parse_http_origin(&next_url)
+                && scheme == "https"
+            {
+                if status == 303
+                    || ((status == 301 || status == 302)
+                        && !cur_method.eq_ignore_ascii_case("GET")
+                        && !cur_method.eq_ignore_ascii_case("HEAD"))
+                {
+                    cur_method = "GET";
+                    cur_body = None;
+                }
+                cur_url = next_url;
+                continue;
+            }
+            return Err(Box::new(ureq::Error::Status(status, resp)));
+        }
+        if status >= 300 {
+            return Err(Box::new(ureq::Error::Status(status, resp)));
+        }
+        return Ok(resp);
     }
-    req = auth.apply(req);
-    let res = if let Some(body) = json_body {
-        req.send_json(body.clone())
-    } else {
-        req.call()
-    };
-    res.map_err(Box::new)
+    unreachable!()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -142,6 +304,17 @@ pub(crate) fn send_with_auth_fallback(
     json_body: Option<&serde_json::Value>,
     secret: &str,
 ) -> Result<ureq::Response> {
+    let mut secrets: Vec<&str> = Vec::with_capacity(3);
+    let trimmed_secret = secret.trim();
+    if !trimmed_secret.is_empty() {
+        secrets.push(trimmed_secret);
+    }
+    if let Some(s) = primary.secret_value() {
+        secrets.push(s);
+    }
+    if let Some(s) = secondary.as_ref().and_then(AuthHeader::secret_value) {
+        secrets.push(s);
+    }
     match send_request_raw(method, url, accept, &primary, json_body, 10) {
         Ok(resp) => Ok(resp),
         Err(err) => {
@@ -154,9 +327,9 @@ pub(crate) fn send_with_auth_fallback(
             };
             if should_retry_secondary && let Some(sec) = secondary {
                 send_request_raw(method, url, accept, &sec, json_body, 10)
-                    .map_err(|e2| map_ureq_error(provider, *e2, secret))
+                    .map_err(|e2| map_ureq_error_secrets(provider, *e2, &secrets))
             } else {
-                Err(map_ureq_error(provider, *err, secret))
+                Err(map_ureq_error_secrets(provider, *err, &secrets))
             }
         }
     }
@@ -175,26 +348,68 @@ pub(crate) fn parse_next_link_header(link: &str, current_url: &str) -> Option<St
             s == "rel=\"next\"" || s == "rel='next'" || s == "rel=next"
         });
         if is_next && !target.is_empty() {
-            return Some(resolve_relative_url(target, current_url));
+            return resolve_relative_url(current_url, target);
         }
     }
     None
 }
 
-pub(crate) fn resolve_relative_url(target: &str, current_url: &str) -> String {
-    if target.starts_with("http://") || target.starts_with("https://") {
-        return target.to_string();
+/// Resolve a pagination or redirect `target` against `base_url`, strictly enforcing
+/// same-origin (`scheme + lowercase host + effective port`) when `target` is absolute
+/// and rejecting scheme-relative (`//...`) or non-HTTP(S) URLs so credentials are never
+/// exfiltrated cross-origin.
+pub(crate) fn resolve_relative_url(base_url: &str, target: &str) -> Option<String> {
+    let target = target.trim();
+    if target.is_empty()
+        || target.starts_with("//")
+        || target.chars().any(|c| c.is_control() || c == '\\')
+    {
+        return None;
     }
-    if let Some(scheme_idx) = current_url.find("://") {
-        let after = &current_url[scheme_idx + 3..];
-        let origin_len = scheme_idx + 3 + after.find('/').unwrap_or(after.len());
-        let origin = &current_url[..origin_len];
-        if target.starts_with('/') {
-            return format!("{origin}{target}");
-        }
-        return format!("{origin}/{target}");
+    let base_origin = parse_http_origin(base_url)?;
+    let lower_target = target.to_ascii_lowercase();
+    if lower_target.starts_with("http://") || lower_target.starts_with("https://") {
+        let target_origin = parse_http_origin(target)?;
+        return (target_origin == base_origin).then(|| target.to_string());
     }
-    target.to_string()
+    if target.contains("://")
+        || (!target.starts_with('/')
+            && target
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or("")
+                .contains(':'))
+    {
+        return None;
+    }
+    let base_trimmed = base_url.trim();
+    let scheme_idx = base_trimmed.find("://")?;
+    let after = &base_trimmed[scheme_idx + 3..];
+    let auth_len = after.find(['/', '?', '#']).unwrap_or(after.len());
+    let origin = &base_trimmed[..scheme_idx + 3 + auth_len];
+    if target.starts_with('/') {
+        Some(format!("{origin}{target}"))
+    } else {
+        Some(format!("{origin}/{target}"))
+    }
+}
+
+pub(crate) fn encode_url_path_segment(seg: &str) -> String {
+    match seg {
+        "." => "%2E".to_string(),
+        ".." => "%2E%2E".to_string(),
+        _ => percent_encode(seg),
+    }
+}
+
+pub(crate) fn encode_url_path_segments(path: &str) -> String {
+    path.trim()
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(encode_url_path_segment)
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 pub(crate) fn append_or_replace_query_param(url: &str, key: &str, val: &str) -> String {

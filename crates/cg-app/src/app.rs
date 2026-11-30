@@ -8,11 +8,11 @@ use eframe::egui::{self, Align, Layout, Pos2, Rect, Sense, Vec2};
 use crate::state::caches::CgUiCaches;
 use crate::state::selection::SelectionState;
 use crate::state::{
-    CloneWizardState, ConflictSolverState, HostingPrState, ModalState, ParityExtensionsState,
-    TileRow, WorkspaceLayoutState,
+    CloneWizardState, ConflictSolverState, GitUndoStack, HostingPrState, ModalState,
+    ParityExtensionsState, TileRow, WorkspaceLayoutState,
 };
 use crate::theme::palette::to_color32;
-use crate::worker::{ConfigSaveManager, FsWatcher, JobScheduler};
+use crate::worker::{AutoFetchManager, ConfigSaveManager, FsWatcher, JobScheduler};
 
 pub(crate) fn left_sidebar_visible_for_perspective(perspective: WindowPerspective) -> bool {
     matches!(
@@ -29,6 +29,7 @@ pub struct CleverGitApp {
     pub graph_layout: CommitGraphLayout,
 
     pub(crate) jobs: JobScheduler,
+    pub(crate) auto_fetch: AutoFetchManager,
     pub(crate) fs_watcher: Option<FsWatcher>,
     pub(crate) config_saver: ConfigSaveManager,
     pub(crate) caches: CgUiCaches,
@@ -40,6 +41,7 @@ pub struct CleverGitApp {
     pub(crate) clone_wizard: CloneWizardState,
     pub(crate) modals: ModalState,
     pub(crate) parity: ParityExtensionsState,
+    pub(crate) undo_stack: GitUndoStack,
 }
 
 impl CleverGitApp {
@@ -58,52 +60,87 @@ impl CleverGitApp {
         Self::new_with_config(cc, WorkspaceConfig::load())
     }
 
-    pub fn new_with_config(cc: &eframe::CreationContext<'_>, mut config: WorkspaceConfig) -> Self {
+    pub fn new_with_config(cc: &eframe::CreationContext<'_>, config: WorkspaceConfig) -> Self {
+        Self::new_with_config_and_cli(cc, config, None)
+    }
+
+    pub fn new_with_config_and_cli(
+        cc: &eframe::CreationContext<'_>,
+        mut config: WorkspaceConfig,
+        cli_invalid_path: Option<PathBuf>,
+    ) -> Self {
         crate::theme::fonts::setup_cjk_fonts(&cc.egui_ctx);
         egui_extras::install_image_loaders(&cc.egui_ctx);
+        cc.egui_ctx
+            .options_mut(|o| o.zoom_with_keyboard = false);
 
-        if !config.repositories.is_empty() && config.active_repo_path.is_none() {
-            config.active_repo_path = config.repositories.first().map(|r| r.path.clone());
+        if let Some(ref active) = config.active_repo_path
+            && !active.is_dir()
+        {
+            config.active_repo_path = config
+                .repositories
+                .iter()
+                .find(|r| r.path.is_dir())
+                .map(|r| r.path.clone());
+        } else if !config.repositories.is_empty() && config.active_repo_path.is_none() {
+            config.active_repo_path = config
+                .repositories
+                .iter()
+                .find(|r| r.path.is_dir())
+                .map(|r| r.path.clone());
         }
 
         let resolved_lang = config.language.resolve();
         let tr = config.i18n();
-        let initial_toast = format!(
-            "{} {} [{}]",
-            tr.status_ready_lang,
-            resolved_lang.native_name(),
-            resolved_lang.code()
-        );
+        let (initial_toast, initial_toast_is_error) = if let Some(bad_path) = cli_invalid_path {
+            (
+                format!("{}: {}", tr.err_cli_invalid_repo, bad_path.display()),
+                true,
+            )
+        } else {
+            (
+                format!(
+                    "{} {} [{}]",
+                    tr.status_ready_lang,
+                    resolved_lang.native_name(),
+                    resolved_lang.code()
+                ),
+                false,
+            )
+        };
 
         let mut app = Self::build_initial_state(
             config,
             initial_toast,
-            false,
+            initial_toast_is_error,
             Some(cc.egui_ctx.clone()),
             ConfigSaveManager::new(),
         );
         app.apply_theme(&cc.egui_ctx);
+        crate::theme::apply_ui_zoom(&cc.egui_ctx, app.config.ui_zoom);
 
         if app.config.repositories.is_empty() {
-            let candidate_roots: Vec<PathBuf> = [
-                dirs::document_dir().map(|d| d.join("Projects")),
-                dirs::home_dir().map(|h| h.join("Projects")),
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
-            let demo_sample_repo = if cfg!(feature = "demo") {
-                Some(
+            #[cfg(feature = "demo")]
+            {
+                let candidate_roots: Vec<PathBuf> = [
+                    dirs::document_dir().map(|d| d.join("Projects")),
+                    dirs::home_dir().map(|h| h.join("Projects")),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                let demo_sample_repo = Some(
                     dirs::data_local_dir()
                         .unwrap_or_else(std::env::temp_dir)
                         .join("clevergit")
                         .join("sample-repo"),
-                )
-            } else {
-                None
-            };
-            app.jobs
-                .dispatch_startup_discover(&cc.egui_ctx, candidate_roots, demo_sample_repo);
+                );
+                app.jobs.dispatch_startup_discover(
+                    &cc.egui_ctx,
+                    candidate_roots,
+                    demo_sample_repo,
+                );
+            }
         } else {
             if let Some(repo) = app.config.active_repo_path.clone() {
                 if let Some(cached) = crate::state::snapshot_cache::load_cached_snapshot(&repo) {
@@ -173,6 +210,7 @@ impl CleverGitApp {
             snapshot: RepositorySnapshot::default(),
             graph_layout: CommitGraphLayout::default(),
             jobs,
+            auto_fetch: AutoFetchManager::new(),
             fs_watcher,
             config_saver,
             caches: CgUiCaches::default(),
@@ -183,6 +221,7 @@ impl CleverGitApp {
             clone_wizard,
             modals,
             parity,
+            undo_stack: GitUndoStack::default(),
         }
     }
 
@@ -222,13 +261,14 @@ impl CleverGitApp {
     }
 
     pub(crate) fn switch_active_repo(&mut self, ctx: &egui::Context, repo: PathBuf) {
-        // Cache outgoing tab snapshot for 0ms multi-tab switching
-        if let Some(prev) = self.config.active_repo_path.clone()
-            && !self.snapshot.root_path.as_os_str().is_empty()
-        {
-            self.parity
-                .tab_snapshots
-                .insert(prev, (self.snapshot.clone(), self.graph_layout.clone()));
+        if let Some(prev) = self.config.active_repo_path.clone() {
+            self.selection.save_commit_draft(&prev);
+            // Cache outgoing tab snapshot for 0ms multi-tab switching
+            if !self.snapshot.root_path.as_os_str().is_empty() {
+                self.parity
+                    .tab_snapshots
+                    .insert(prev, (self.snapshot.clone(), self.graph_layout.clone()));
+            }
         }
         if !self.config.open_repo_tabs.contains(&repo) {
             self.config.open_repo_tabs.push(repo.clone());
@@ -237,10 +277,12 @@ impl CleverGitApp {
         self.save_config_async();
         self.layout_state.selected_directory = None;
         self.selection.reset_for_repo_switch();
+        self.selection.restore_commit_draft(&repo);
         self.conflict.reset_for_repo_switch();
         self.hosting_ui.reset_for_repo_switch();
-        self.modals.workflows.reset_for_repo_switch();
+        self.modals.reset_for_repo_switch();
         self.parity.reset_for_repo_switch();
+        self.undo_stack.clear();
         if let Some((cached_snap, cached_layout)) = self.parity.tab_snapshots.get(&repo).cloned() {
             self.snapshot = cached_snap;
             self.graph_layout = cached_layout;
@@ -255,8 +297,33 @@ impl CleverGitApp {
         self.caches.bump_commit_diff();
         self.caches.bump_deepgit();
         self.jobs.advance_repo_generation();
+        self.auto_fetch.reset_timer();
         self.watch_active_repo(&repo);
         self.request_refresh_repository(ctx);
+    }
+
+    pub(crate) fn set_ui_zoom(&mut self, ctx: &egui::Context, zoom: f32) {
+        let clamped = if zoom.is_finite() {
+            ((zoom.clamp(cg_core::MIN_UI_ZOOM, cg_core::MAX_UI_ZOOM)) * 100.0).round() / 100.0
+        } else {
+            cg_core::DEFAULT_UI_ZOOM
+        };
+        if (self.config.ui_zoom - clamped).abs() > 0.001 {
+            self.config.ui_zoom = clamped;
+            self.mark_config_dirty(ctx);
+        }
+        crate::theme::apply_ui_zoom(ctx, clamped);
+    }
+
+    pub(crate) fn is_welcome_screen_active(&self) -> bool {
+        self.config.active_repo_path.is_none()
+            && self.snapshot.root_path.as_os_str().is_empty()
+            && self.snapshot.files.is_empty()
+            && self.snapshot.commits.is_empty()
+            && self.snapshot.remotes.is_empty()
+            && self.selection.blame_entries.is_empty()
+            && self.hosting_ui.pull_requests.is_empty()
+            && self.conflict.conflict_doc.file_path.is_empty()
     }
 
     pub(crate) fn compiled_ref_rules(&mut self) -> Vec<cg_core::CompiledRefGroupRule> {
@@ -312,11 +379,18 @@ impl CleverGitApp {
     }
 
     fn track_viewport_geometry(&mut self, ctx: &egui::Context) {
+        let zoom = if self.config.ui_zoom.is_finite() {
+            self.config
+                .ui_zoom
+                .clamp(cg_core::MIN_UI_ZOOM, cg_core::MAX_UI_ZOOM)
+        } else {
+            cg_core::DEFAULT_UI_ZOOM
+        };
         let (inner_size, outer_pos, maximized) = ctx.input(|i| {
             let vp = i.viewport();
             (
-                vp.inner_rect.map(|r| (r.width(), r.height())),
-                vp.outer_rect.map(|r| (r.min.x, r.min.y)),
+                vp.inner_rect.map(|r| (r.width() * zoom, r.height() * zoom)),
+                vp.outer_rect.map(|r| (r.min.x * zoom, r.min.y * zoom)),
                 vp.maximized.unwrap_or(self.layout_state.window_maximized),
             )
         });
@@ -372,7 +446,9 @@ impl CleverGitApp {
         self.render_activity_rail(ctx);
         self.render_repo_state_banner(ctx);
 
-        let show_sidebar = left_sidebar_visible_for_perspective(self.config.active_perspective);
+        let show_welcome = self.is_welcome_screen_active();
+        let show_sidebar =
+            !show_welcome && left_sidebar_visible_for_perspective(self.config.active_perspective);
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
@@ -382,6 +458,11 @@ impl CleverGitApp {
             .show(ctx, |ui| {
                 let full_rect = ui.available_rect_before_wrap();
                 ui.allocate_rect(full_rect, Sense::hover());
+
+                if show_welcome {
+                    self.render_welcome_screen(ui, full_rect);
+                    return;
+                }
 
                 if !show_sidebar {
                     self.render_active_perspective_in_rect(ui, full_rect);
@@ -456,13 +537,21 @@ pub(crate) fn active_i18n(ctx: &egui::Context) -> &'static cg_core::I18n {
 
 impl eframe::App for CleverGitApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let frame_t0 = std::time::Instant::now();
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        crate::theme::apply_ui_zoom(ctx, self.config.ui_zoom);
         self.poll_background_tasks(ctx);
         self.handle_shortcuts(ctx);
         self.track_viewport_geometry(ctx);
         self.render_obsidian_frame(ctx);
+        let elapsed_ms = frame_t0.elapsed().as_millis();
+        if elapsed_ms >= 200 {
+            log::warn!("Slow UI frame detected: {elapsed_ms} ms");
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        log::info!("CleverGit exiting cleanly");
         self.sync_layout_to_config();
         if let Err(err) = self.config_saver.flush_sync(&self.config) {
             eprintln!("CleverGit failed to flush config on exit: {err}");

@@ -213,7 +213,6 @@ impl CleverGitApp {
                 );
                 let total_steps = self.selection.origin_steps.len();
                 let total_h = self.caches.deepgit_origin_heights.total_height;
-                let steps = self.selection.origin_steps.clone();
                 let dark = self.config.dark_mode;
                 let ai_busy = self.jobs.is_ai_busy();
 
@@ -239,12 +238,14 @@ impl CleverGitApp {
                                 self.caches.deepgit_origin_heights.prefix_offsets[start_idx],
                             );
                         }
-                        for (offset_i, step) in steps[start_idx..end_idx].iter().enumerate() {
-                            let idx = start_idx + offset_i;
+                        for idx in start_idx..end_idx {
+                            let Some(step) = self.selection.origin_steps.get(idx).cloned() else {
+                                break;
+                            };
                             self.paint_origin_chain_card(
                                 ui,
                                 idx,
-                                step,
+                                &step,
                                 editor_bg,
                                 border_col,
                                 dark,

@@ -1,4 +1,7 @@
 pub(crate) mod detail;
+pub(crate) mod diff_model;
+pub(crate) mod inline_review;
+pub(crate) mod inline_review_threads;
 pub(crate) mod list;
 
 use cg_core::{HostingProviderKind, I18n};
@@ -41,7 +44,12 @@ impl CleverGitApp {
             self.spawn_pr_fetch_details(&ctx, pr_num);
         }
 
-        self.render_hosting_header(ui, &ctx, provider_kind, &slug, tr);
+        let relogin_account_idx = remote_url_opt.as_deref().and_then(|url| {
+            HostingIntegration::find_matching_account(url, &self.config.hosting_accounts)
+                .filter(|(_, a)| !a.verified && a.effective_kind().supports_oauth_sso())
+                .map(|(idx, _)| idx)
+        });
+        self.render_hosting_header(ui, &ctx, provider_kind, &slug, relogin_account_idx, tr);
         ui.add_space(6.0);
 
         let avail = ui.available_rect_before_wrap();
@@ -73,6 +81,7 @@ impl CleverGitApp {
         ctx: &egui::Context,
         provider_kind: HostingProviderKind,
         slug: &str,
+        relogin_account_idx: Option<usize>,
         tr: &'static I18n,
     ) {
         let hosting_busy = self.jobs.is_hosting_busy();
@@ -92,10 +101,22 @@ impl CleverGitApp {
                     tr.hosting_configured_accounts,
                     self.config.hosting_accounts.len()
                 );
+                let relogin_w = if relogin_account_idx.is_some() {
+                    measure_text_width(ui, btn_font.clone(), tr.hosting_btn_relogin_oauth) + 22.0
+                } else {
+                    0.0
+                };
+                let busy_w = if hosting_busy {
+                    24.0 + measure_text_width(ui, btn_font.clone(), tr.clone_btn_cancel) + 18.0
+                } else {
+                    0.0
+                };
                 let right_w = measure_text_width(ui, btn_font.clone(), tr.pr_new) + 22.0
                     + measure_text_width(ui, btn_font.clone(), tr.hosting_sync_live) + 22.0
+                    + measure_text_width(ui, btn_font.clone(), tr.stacks_menu_item) + 22.0
                     + measure_text_width(ui, btn_font, tr.hosting_configure_wizard) + 22.0
-                    + if hosting_busy { 24.0 } else { 0.0 }
+                    + relogin_w
+                    + busy_w
                     + 24.0;
                 let fixed_left_w = 16.0 + 8.0 + measure_text_width(ui, acct_font, &acct_text) + 20.0;
                 let slug_budget = inner_w - right_w - fixed_left_w - 12.0;
@@ -125,6 +146,7 @@ impl CleverGitApp {
                                 ui,
                                 ctx,
                                 provider_kind,
+                                relogin_account_idx,
                                 hosting_busy,
                                 tr,
                             );
@@ -159,6 +181,7 @@ impl CleverGitApp {
                                 ui,
                                 ctx,
                                 provider_kind,
+                                relogin_account_idx,
                                 hosting_busy,
                                 tr,
                             );
@@ -173,6 +196,7 @@ impl CleverGitApp {
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         provider_kind: HostingProviderKind,
+        relogin_account_idx: Option<usize>,
         hosting_busy: bool,
         tr: &'static I18n,
     ) {
@@ -190,8 +214,8 @@ impl CleverGitApp {
             .clicked()
         {
             self.hosting_ui.show_new_pr_form = !self.hosting_ui.show_new_pr_form;
-            if self.hosting_ui.show_new_pr_form && self.hosting_ui.new_pr_source.trim().is_empty() {
-                self.hosting_ui.new_pr_source = self.snapshot.head_branch.clone();
+            if self.hosting_ui.show_new_pr_form {
+                self.prefill_new_pr_branches();
             }
         }
         if ui
@@ -199,6 +223,25 @@ impl CleverGitApp {
             .clicked()
         {
             self.spawn_hosting_sync_prs(ctx);
+        }
+        if let Some(idx) = relogin_account_idx {
+            let warn_col = to_color32(self.palette.wt_index_modified);
+            if ui
+                .add_enabled(
+                    !hosting_busy,
+                    egui::Button::new(
+                        RichText::new(tr.hosting_btn_relogin_oauth)
+                            .strong()
+                            .color(warn_col),
+                    ),
+                )
+                .clicked()
+            {
+                self.spawn_hosting_oauth_relogin(ctx, idx);
+            }
+        }
+        if ui.button(tr.stacks_menu_item).clicked() {
+            self.open_stacks_modal(ctx);
         }
         if ui.button(tr.hosting_configure_wizard).clicked() {
             self.modals.show_settings_modal = true;
@@ -209,6 +252,9 @@ impl CleverGitApp {
         }
         if hosting_busy {
             ui.spinner();
+            if ui.small_button(tr.clone_btn_cancel).clicked() {
+                self.cancel_hosting_job();
+            }
         }
     }
 }

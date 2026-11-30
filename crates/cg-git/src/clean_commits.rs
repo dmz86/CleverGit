@@ -154,25 +154,48 @@ impl GitEngine {
             .run_git(repo, &["rev-parse", "--verify", "HEAD"])?
             .trim()
             .to_string();
+        let parent_oid = self
+            .run_git(repo, &["rev-parse", "--verify", &format!("{full_target}^")])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         if full_target == head_oid {
-            // Splitting HEAD directly: mixed reset HEAD~1 leaves all changes unstaged in Working Tree
-            self.run_git(repo, &["reset", "--mixed", "HEAD~1", "--"])?;
+            if parent_oid.is_some() {
+                // Splitting HEAD directly: mixed reset HEAD~1 leaves all changes unstaged in Working Tree
+                self.run_git(repo, &["reset", "--mixed", "HEAD~1", "--"])?;
+            } else {
+                // Splitting single root commit at HEAD: only transition to unborn when HEAD is a symbolic branch ref!
+                let sym = self
+                    .run_git(repo, &["symbolic-ref", "-q", "HEAD"])
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "Cannot split root commit while HEAD is detached (refusing to delete .git/HEAD); switch to a branch first."
+                        )
+                    })?;
+                let sym_trimmed = sym.trim();
+                if !sym_trimmed.starts_with("refs/heads/") {
+                    bail!("Cannot split root commit on non-branch symbolic ref '{sym_trimmed}'.");
+                }
+                let sym_ref = validate_ref_name(sym_trimmed)?;
+                self.run_git(repo, &["update-ref", "-d", sym_ref])?;
+                self.unstage_all(repo)?;
+            }
             return Ok(format!(
                 "Split HEAD ({}): changes are now unstaged in Working Tree. Stage & commit in atomic pieces.",
                 &full_target[..full_target.len().min(7)]
             ));
         }
 
-        let _ = self.modify_non_head_commit_start(repo, &full_target)?;
-        // Unpack the stopped commit into the Working Tree
-        if self.run_git(repo, &["rev-parse", "--verify", "HEAD~1"]).is_ok() {
-            self.run_git(repo, &["reset", "--mixed", "HEAD~1", "--"])?;
-        } else {
-            // Root commit split
-            self.run_git(repo, &["update-ref", "-d", "HEAD"])?;
-            self.run_git(repo, &["reset"])?;
+        if parent_oid.is_none() {
+            bail!(
+                "Cannot split non-HEAD root commit directly while rebase detaches HEAD; use Interactive Rebase Edit + Amend instead."
+            );
         }
+
+        let _ = self.modify_non_head_commit_start(repo, &full_target)?;
+        // Unpack the stopped commit into the Working Tree (guaranteed to have HEAD~1 since parent_oid.is_some())
+        self.run_git(repo, &["reset", "--mixed", "HEAD~1", "--"])?;
         Ok(format!(
             "Splitting commit {}: changes unpacked into Working Tree. Create 2+ commits, then click Continue Rebase.",
             &full_target[..full_target.len().min(7)]
@@ -199,7 +222,10 @@ impl GitEngine {
             .trim()
             .to_string();
         if full_target == head_oid {
-            return self.run_git(repo, &["commit", "--amend", "--only", "-m", msg]);
+            return self.run_git(
+                repo,
+                &["-c", "commit.cleanup=verbatim", "commit", "--amend", "--only", "-m", msg],
+            );
         }
 
         let (base_ref, commits) = self.collect_linear_commits_from_ancestor(repo, &full_target)?;
@@ -575,7 +601,7 @@ impl GitEngine {
             let _ = self.delete_branch(repo, &feature, force_del);
         }
         if cfg.push_after_finish {
-            let _ = self.push_with_auth(repo, false, false, auth);
+            self.push_with_auth(repo, false, false, auth)?;
         }
         Ok(format!(
             "Finished feature '{feature}' into '{trunk}' ({mode:?})"
@@ -856,5 +882,74 @@ mod tests {
             .trim()
             .to_string();
         assert_eq!(actual_rel_oid, expected_rel_oid);
+    }
+
+    #[test]
+    fn test_split_root_commit_preserves_dot_git_head_and_reword_preserves_hash_headings() {
+        // 1. Single root commit on branch `main`: split_commit_start resets `main` to unborn while keeping `.git/HEAD` intact!
+        let (root_dir, mut root_eng) = init_temp_repo();
+        let root_repo = root_dir.path();
+        fs::write(root_repo.join("a.txt"), "a\n").unwrap();
+        fs::write(root_repo.join("b.txt"), "b\n").unwrap();
+        root_eng.run_git(root_repo, &["add", "."]).unwrap();
+        root_eng
+            .commit(root_repo, "# Heading\n\nBody line", false, false, false)
+            .unwrap();
+        let full_msg = root_eng.run_git(root_repo, &["log", "-1", "--format=%B"]).unwrap();
+        assert!(
+            full_msg.starts_with("# Heading"),
+            "commit message starting with '#' must be preserved verbatim, got: {full_msg:?}"
+        );
+        let c_root = root_eng.run_git(root_repo, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        // Detached root split must fail safely without deleting `.git/HEAD`
+        root_eng
+            .run_git(root_repo, &["checkout", "--detach", &c_root])
+            .unwrap();
+        assert!(root_eng.split_commit_start(root_repo, &c_root).is_err());
+        assert!(root_repo.join(".git/HEAD").is_file());
+
+        // Switch back to `main` and split root commit cleanly
+        root_eng.checkout_ref(root_repo, "main").unwrap();
+        root_eng
+            .split_commit_start(root_repo, &c_root)
+            .expect("split single root commit on branch");
+        assert!(root_repo.join(".git/HEAD").is_file());
+        assert!(root_eng.run_git(root_repo, &["rev-parse", "--verify", "HEAD"]).is_err());
+        assert!(root_repo.join("a.txt").is_file() && root_repo.join("b.txt").is_file());
+
+        // 2. Non-HEAD root commit split must refuse before detaching/corrupting `.git/HEAD`,
+        //    and reword_non_head_commit must preserve `#` Markdown headings!
+        let (dir2, mut eng2) = init_temp_repo();
+        let repo2 = dir2.path();
+        let r1 = commit_file(&mut eng2, repo2, "f1.txt", "1\n", "First");
+        let _r2 = commit_file(&mut eng2, repo2, "f2.txt", "2\n", "Second");
+        assert!(eng2.split_commit_start(repo2, &r1).is_err());
+        assert!(repo2.join(".git/HEAD").is_file());
+
+        eng2.reword_non_head_commit(repo2, &r1, "First\n\n# Markdown Section\nDetails")
+            .expect("reword root with # heading");
+        let root_body = eng2
+            .run_git(repo2, &["log", "--format=%B", "HEAD~1", "-n1"])
+            .unwrap();
+        assert!(
+            root_body.contains("# Markdown Section"),
+            "expected '# Markdown Section' preserved after rebase reword, got: {root_body:?}"
+        );
+
+        // 3. feature_flow_finish with push_after_finish=true propagates push error when no remote exists
+        let br = eng2
+            .feature_flow_start(repo2, &FeatureFlowConfig::default(), "main", "push-err")
+            .unwrap();
+        commit_file(&mut eng2, repo2, "feat.txt", "x\n", "feat");
+        let push_cfg = FeatureFlowConfig {
+            push_after_finish: true,
+            ..Default::default()
+        };
+        assert!(
+            eng2.feature_flow_finish(repo2, &push_cfg, "main", &br, FeatureFinishMode::Merge, None)
+                .is_err(),
+            "push_after_finish failure must be propagated instead of swallowed"
+        );
     }
 }

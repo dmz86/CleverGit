@@ -12,7 +12,8 @@ pub mod i18n;
 pub use i18n::*;
 pub mod keyring_vault;
 pub use keyring_vault::{
-    AI_API_KEY_ACCOUNT, KEYRING_SERVICE, MemorySecretStore, OsKeyringStore, SecretStore,
+    AI_API_KEY_ACCOUNT, JIRA_API_TOKEN_ACCOUNT, KEYRING_SERVICE, MemorySecretStore, OsKeyringStore,
+    SecretStore, ci_connector_account_key,
 };
 
 /// The Three Main Window Styles of SmartGit (`Working Tree`, `Log`, `Standard`) plus specialized tools.
@@ -925,6 +926,8 @@ pub struct AiSettings {
     pub ollama_endpoint: String,
     #[serde(default = "default_agy_binary")]
     pub agy_binary: String,
+    #[serde(default = "default_true")]
+    pub follow_gui_language: bool,
     #[serde(default = "default_commit_language")]
     pub commit_language: String,
     #[serde(default = "default_commit_prompt")]
@@ -957,6 +960,7 @@ impl std::fmt::Debug for AiSettings {
             .field("api_key", &"[REDACTED]")
             .field("ollama_endpoint", &self.ollama_endpoint)
             .field("agy_binary", &self.agy_binary)
+            .field("follow_gui_language", &self.follow_gui_language)
             .field("commit_language", &self.commit_language)
             .field("commit_prompt", &self.commit_prompt)
             .field("reword_prompt", &self.reword_prompt)
@@ -973,6 +977,23 @@ impl std::fmt::Debug for AiSettings {
 }
 
 impl AiSettings {
+    /// Effective language sent to AI providers.
+    /// When `follow_gui_language` is `true`, returns lowercase 3-letter `AppLanguage::code()`
+    /// (e.g., `"eng"`, `"ita"`, `"esp"`, `"fra"`, `"deu"`, `"jpn"`).
+    /// Otherwise returns trimmed `commit_language`, falling back to `"en"` if blank.
+    pub fn effective_commit_language(&self, gui_lang: AppLanguage) -> String {
+        if self.follow_gui_language {
+            gui_lang.code().to_ascii_lowercase()
+        } else {
+            let manual = self.commit_language.trim();
+            if manual.is_empty() {
+                default_commit_language()
+            } else {
+                manual.to_string()
+            }
+        }
+    }
+
     pub fn effective_timeout_secs(&self) -> u64 {
         match self.provider {
             AiProviderKind::Ollama => self.timeout_ollama_secs.clamp(1, 300),
@@ -1071,6 +1092,7 @@ impl Default for AiSettings {
             api_key: String::new(),
             ollama_endpoint: default_ollama_endpoint(),
             agy_binary: default_agy_binary(),
+            follow_gui_language: true,
             commit_language: default_commit_language(),
             commit_prompt: default_commit_prompt(),
             reword_prompt: default_reword_prompt(),
@@ -1402,6 +1424,8 @@ pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 2;
 #[derive(Clone, Serialize, Deserialize)]
 pub struct HostingAccount {
     #[serde(default)]
+    pub account_id: String,
+    #[serde(default)]
     pub kind: HostingProviderKind,
     #[serde(default)]
     pub provider_name: String,
@@ -1426,6 +1450,7 @@ pub struct HostingAccount {
 impl Default for HostingAccount {
     fn default() -> Self {
         Self {
+            account_id: String::new(),
             kind: HostingProviderKind::default(),
             provider_name: String::new(),
             host_url: String::new(),
@@ -1443,6 +1468,7 @@ impl Default for HostingAccount {
 impl std::fmt::Debug for HostingAccount {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HostingAccount")
+            .field("account_id", &self.account_id)
             .field("kind", &self.kind)
             .field("provider_name", &self.provider_name)
             .field("host_url", &self.host_url)
@@ -1457,23 +1483,71 @@ impl std::fmt::Debug for HostingAccount {
     }
 }
 
+fn generate_hosting_account_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = u64::from(std::process::id());
+    format!("{nanos:016x}{:016x}", (pid << 32) ^ seq)
+}
+
 impl HostingAccount {
     pub fn effective_kind(&self) -> HostingProviderKind {
-        HostingProviderKind::from_name_or_url(&self.provider_name, &self.host_url)
+        if self.kind != HostingProviderKind::SelfHostedGit {
+            self.kind
+        } else {
+            HostingProviderKind::from_name_or_url(&self.provider_name, &self.host_url)
+        }
     }
 
-    pub fn keyring_account_key(&self) -> String {
-        let kind = format!("{:?}", self.effective_kind()).to_lowercase();
-        let host = self
-            .host_url
+    pub fn ensure_account_id(&mut self) {
+        if self.account_id.trim().is_empty() {
+            self.account_id = generate_hosting_account_id();
+        }
+    }
+
+    fn normalized_keyring_host(&self) -> String {
+        self.host_url
             .trim()
             .to_lowercase()
             .trim_start_matches("https://")
             .trim_start_matches("http://")
             .trim_end_matches('/')
-            .to_string();
+            .to_string()
+    }
+
+    pub fn legacy_keyring_account_key(&self) -> String {
+        let kind = format!("{:?}", self.effective_kind()).to_lowercase();
+        let host = self.normalized_keyring_host();
         let user = self.username.trim().to_lowercase();
         format!("hosting/{kind}/{host}/{user}")
+    }
+
+    pub fn legacy_keyring_refresh_account_key(&self) -> String {
+        format!("{}/refresh_token", self.legacy_keyring_account_key())
+    }
+
+    fn legacy_fallback_account_keys(&self) -> [String; 2] {
+        let kind = format!("{:?}", self.effective_kind()).to_lowercase();
+        let host = self.normalized_keyring_host();
+        [
+            format!("hosting/{kind}/{host}/"),
+            format!("hosting/{kind}/{host}/x-token-auth"),
+        ]
+    }
+
+    pub fn keyring_account_key(&self) -> String {
+        let id = self.account_id.trim();
+        if !id.is_empty() {
+            format!("hosting/id/{id}")
+        } else {
+            self.legacy_keyring_account_key()
+        }
     }
 
     pub fn keyring_refresh_account_key(&self) -> String {
@@ -1717,6 +1791,703 @@ impl Default for DiffPreferencesConfig {
     }
 }
 
+pub const MIN_AUTO_FETCH_INTERVAL_MINS: u32 = 1;
+pub const MAX_AUTO_FETCH_INTERVAL_MINS: u32 = 120;
+pub const DEFAULT_AUTO_FETCH_INTERVAL_MINS: u32 = 5;
+
+pub const MIN_UI_ZOOM: f32 = 0.75;
+pub const MAX_UI_ZOOM: f32 = 2.0;
+pub const DEFAULT_UI_ZOOM: f32 = 1.0;
+
+fn default_auto_fetch_interval_mins() -> u32 {
+    DEFAULT_AUTO_FETCH_INTERVAL_MINS
+}
+
+fn default_ui_zoom() -> f32 {
+    DEFAULT_UI_ZOOM
+}
+
+fn serialize_auto_fetch_interval_mins<S>(
+    mins: &u32,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_u32(
+        (*mins).clamp(MIN_AUTO_FETCH_INTERVAL_MINS, MAX_AUTO_FETCH_INTERVAL_MINS),
+    )
+}
+
+fn deserialize_auto_fetch_interval_mins<'de, D>(
+    deserializer: D,
+) -> std::result::Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let mins = match val {
+        None | Some(serde_json::Value::Null) => DEFAULT_AUTO_FETCH_INTERVAL_MINS,
+        Some(serde_json::Value::Number(n)) => {
+            if let Some(u) = n.as_u64() {
+                u.clamp(
+                    u64::from(MIN_AUTO_FETCH_INTERVAL_MINS),
+                    u64::from(MAX_AUTO_FETCH_INTERVAL_MINS),
+                ) as u32
+            } else if let Some(i) = n.as_i64() {
+                i.clamp(
+                    i64::from(MIN_AUTO_FETCH_INTERVAL_MINS),
+                    i64::from(MAX_AUTO_FETCH_INTERVAL_MINS),
+                ) as u32
+            } else if let Some(f) = n.as_f64() {
+                if f.is_finite() {
+                    f.round().clamp(
+                        f64::from(MIN_AUTO_FETCH_INTERVAL_MINS),
+                        f64::from(MAX_AUTO_FETCH_INTERVAL_MINS),
+                    ) as u32
+                } else {
+                    DEFAULT_AUTO_FETCH_INTERVAL_MINS
+                }
+            } else {
+                DEFAULT_AUTO_FETCH_INTERVAL_MINS
+            }
+        }
+        Some(_) => DEFAULT_AUTO_FETCH_INTERVAL_MINS,
+    };
+    Ok(mins)
+}
+
+fn serialize_ui_zoom<S>(zoom: &f32, serializer: S) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let clean = if zoom.is_finite() {
+        zoom.clamp(MIN_UI_ZOOM, MAX_UI_ZOOM)
+    } else {
+        DEFAULT_UI_ZOOM
+    };
+    serializer.serialize_f32(clean)
+}
+
+fn deserialize_ui_zoom<'de, D>(deserializer: D) -> std::result::Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let zoom = match val {
+        None | Some(serde_json::Value::Null) => DEFAULT_UI_ZOOM,
+        Some(serde_json::Value::Number(n)) => {
+            if let Some(f) = n.as_f64() {
+                if f.is_finite() {
+                    let z = f as f32;
+                    if z.is_finite() {
+                        z.clamp(MIN_UI_ZOOM, MAX_UI_ZOOM)
+                    } else if f > 0.0 {
+                        MAX_UI_ZOOM
+                    } else {
+                        MIN_UI_ZOOM
+                    }
+                } else {
+                    DEFAULT_UI_ZOOM
+                }
+            } else {
+                DEFAULT_UI_ZOOM
+            }
+        }
+        Some(_) => DEFAULT_UI_ZOOM,
+    };
+    Ok(zoom)
+}
+
+/// Activation context for a shortcut so context-scoped actions (e.g. ConflictSolver vs Workspace)
+/// do not falsely report conflicts when sharing a chord such as `Ctrl+Z`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShortcutScope {
+    Global,
+    Workspace,
+    ConflictSolver,
+}
+
+impl ShortcutScope {
+    pub fn overlaps(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Global, _)
+                | (_, Self::Global)
+                | (Self::Workspace, Self::Workspace)
+                | (Self::ConflictSolver, Self::ConflictSolver)
+        )
+    }
+}
+
+/// Platform-independent key identifier for customizable shortcuts (mapped to `egui::Key` in `cg-app`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ShortcutKey {
+    A,
+    B,
+    C,
+    D,
+    E,
+    F,
+    G,
+    H,
+    I,
+    J,
+    K,
+    L,
+    M,
+    N,
+    O,
+    P,
+    Q,
+    R,
+    S,
+    T,
+    U,
+    V,
+    W,
+    X,
+    Y,
+    Z,
+    Num0,
+    Num1,
+    Num2,
+    Num3,
+    Num4,
+    Num5,
+    Num6,
+    Num7,
+    Num8,
+    Num9,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+    Plus,
+    Equals,
+    Minus,
+    Comma,
+    Period,
+    Slash,
+    Backslash,
+    Semicolon,
+    Quote,
+    OpenBracket,
+    CloseBracket,
+    Space,
+    Enter,
+    Tab,
+    Backspace,
+    Delete,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    ArrowUp,
+    ArrowDown,
+    ArrowLeft,
+    ArrowRight,
+}
+
+impl ShortcutKey {
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::A,
+            Self::B,
+            Self::C,
+            Self::D,
+            Self::E,
+            Self::F,
+            Self::G,
+            Self::H,
+            Self::I,
+            Self::J,
+            Self::K,
+            Self::L,
+            Self::M,
+            Self::N,
+            Self::O,
+            Self::P,
+            Self::Q,
+            Self::R,
+            Self::S,
+            Self::T,
+            Self::U,
+            Self::V,
+            Self::W,
+            Self::X,
+            Self::Y,
+            Self::Z,
+            Self::Num0,
+            Self::Num1,
+            Self::Num2,
+            Self::Num3,
+            Self::Num4,
+            Self::Num5,
+            Self::Num6,
+            Self::Num7,
+            Self::Num8,
+            Self::Num9,
+            Self::F1,
+            Self::F2,
+            Self::F3,
+            Self::F4,
+            Self::F5,
+            Self::F6,
+            Self::F7,
+            Self::F8,
+            Self::F9,
+            Self::F10,
+            Self::F11,
+            Self::F12,
+            Self::Plus,
+            Self::Equals,
+            Self::Minus,
+            Self::Comma,
+            Self::Period,
+            Self::Slash,
+            Self::Backslash,
+            Self::Semicolon,
+            Self::Quote,
+            Self::OpenBracket,
+            Self::CloseBracket,
+            Self::Space,
+            Self::Enter,
+            Self::Tab,
+            Self::Backspace,
+            Self::Delete,
+            Self::Home,
+            Self::End,
+            Self::PageUp,
+            Self::PageDown,
+            Self::ArrowUp,
+            Self::ArrowDown,
+            Self::ArrowLeft,
+            Self::ArrowRight,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::A => "A",
+            Self::B => "B",
+            Self::C => "C",
+            Self::D => "D",
+            Self::E => "E",
+            Self::F => "F",
+            Self::G => "G",
+            Self::H => "H",
+            Self::I => "I",
+            Self::J => "J",
+            Self::K => "K",
+            Self::L => "L",
+            Self::M => "M",
+            Self::N => "N",
+            Self::O => "O",
+            Self::P => "P",
+            Self::Q => "Q",
+            Self::R => "R",
+            Self::S => "S",
+            Self::T => "T",
+            Self::U => "U",
+            Self::V => "V",
+            Self::W => "W",
+            Self::X => "X",
+            Self::Y => "Y",
+            Self::Z => "Z",
+            Self::Num0 => "0",
+            Self::Num1 => "1",
+            Self::Num2 => "2",
+            Self::Num3 => "3",
+            Self::Num4 => "4",
+            Self::Num5 => "5",
+            Self::Num6 => "6",
+            Self::Num7 => "7",
+            Self::Num8 => "8",
+            Self::Num9 => "9",
+            Self::F1 => "F1",
+            Self::F2 => "F2",
+            Self::F3 => "F3",
+            Self::F4 => "F4",
+            Self::F5 => "F5",
+            Self::F6 => "F6",
+            Self::F7 => "F7",
+            Self::F8 => "F8",
+            Self::F9 => "F9",
+            Self::F10 => "F10",
+            Self::F11 => "F11",
+            Self::F12 => "F12",
+            Self::Plus => "+",
+            Self::Equals => "=",
+            Self::Minus => "-",
+            Self::Comma => ",",
+            Self::Period => ".",
+            Self::Slash => "/",
+            Self::Backslash => "\\",
+            Self::Semicolon => ";",
+            Self::Quote => "'",
+            Self::OpenBracket => "[",
+            Self::CloseBracket => "]",
+            Self::Space => "Space",
+            Self::Enter => "Enter",
+            Self::Tab => "Tab",
+            Self::Backspace => "Backspace",
+            Self::Delete => "Delete",
+            Self::Home => "Home",
+            Self::End => "End",
+            Self::PageUp => "PageUp",
+            Self::PageDown => "PageDown",
+            Self::ArrowUp => "Up",
+            Self::ArrowDown => "Down",
+            Self::ArrowLeft => "Left",
+            Self::ArrowRight => "Right",
+        }
+    }
+}
+
+/// Modifier + key combination for a customizable keyboard shortcut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct KeyChord {
+    #[serde(default)]
+    pub primary: bool,
+    #[serde(default)]
+    pub shift: bool,
+    #[serde(default)]
+    pub alt: bool,
+    pub key: ShortcutKey,
+}
+
+impl KeyChord {
+    pub const fn plain(key: ShortcutKey) -> Self {
+        Self {
+            primary: false,
+            shift: false,
+            alt: false,
+            key,
+        }
+    }
+
+    pub const fn primary(key: ShortcutKey) -> Self {
+        Self {
+            primary: true,
+            shift: false,
+            alt: false,
+            key,
+        }
+    }
+
+    pub const fn primary_shift(key: ShortcutKey) -> Self {
+        Self {
+            primary: true,
+            shift: true,
+            alt: false,
+            key,
+        }
+    }
+
+    pub const fn alt(key: ShortcutKey) -> Self {
+        Self {
+            primary: false,
+            shift: false,
+            alt: true,
+            key,
+        }
+    }
+
+    pub fn format_for_platform(self, is_macos: bool) -> String {
+        let mut out = String::new();
+        if self.primary {
+            out.push_str(if is_macos { "⌘" } else { "Ctrl+" });
+        }
+        if self.alt {
+            out.push_str("Alt+");
+        }
+        if self.shift {
+            out.push_str("Shift+");
+        }
+        out.push_str(self.key.label());
+        out
+    }
+
+    pub fn format_display(self) -> String {
+        self.format_for_platform(cfg!(target_os = "macos"))
+    }
+}
+
+/// Bindable application shortcut actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ShortcutAction {
+    CommandPalette,
+    OpenCloneWizard,
+    OpenPreferences,
+    SaveConflict,
+    ConflictUndo,
+    ConflictRedo,
+    FindInDiff,
+    RefreshRepo,
+    PerspectiveWorkingTree,
+    PerspectiveLogGraph,
+    PerspectiveStandard,
+    PerspectiveConflictSolver,
+    PerspectiveDeepGit,
+    PerspectiveHosting,
+    UndoGit,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+}
+
+impl ShortcutAction {
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::CommandPalette,
+            Self::OpenCloneWizard,
+            Self::OpenPreferences,
+            Self::SaveConflict,
+            Self::ConflictUndo,
+            Self::ConflictRedo,
+            Self::FindInDiff,
+            Self::RefreshRepo,
+            Self::PerspectiveWorkingTree,
+            Self::PerspectiveLogGraph,
+            Self::PerspectiveStandard,
+            Self::PerspectiveConflictSolver,
+            Self::PerspectiveDeepGit,
+            Self::PerspectiveHosting,
+            Self::UndoGit,
+            Self::ZoomIn,
+            Self::ZoomOut,
+            Self::ZoomReset,
+        ]
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::CommandPalette => "CommandPalette",
+            Self::OpenCloneWizard => "OpenCloneWizard",
+            Self::OpenPreferences => "OpenPreferences",
+            Self::SaveConflict => "SaveConflict",
+            Self::ConflictUndo => "ConflictUndo",
+            Self::ConflictRedo => "ConflictRedo",
+            Self::FindInDiff => "FindInDiff",
+            Self::RefreshRepo => "RefreshRepo",
+            Self::PerspectiveWorkingTree => "PerspectiveWorkingTree",
+            Self::PerspectiveLogGraph => "PerspectiveLogGraph",
+            Self::PerspectiveStandard => "PerspectiveStandard",
+            Self::PerspectiveConflictSolver => "PerspectiveConflictSolver",
+            Self::PerspectiveDeepGit => "PerspectiveDeepGit",
+            Self::PerspectiveHosting => "PerspectiveHosting",
+            Self::UndoGit => "UndoGit",
+            Self::ZoomIn => "ZoomIn",
+            Self::ZoomOut => "ZoomOut",
+            Self::ZoomReset => "ZoomReset",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "CommandPalette" => Some(Self::CommandPalette),
+            "OpenCloneWizard" => Some(Self::OpenCloneWizard),
+            "OpenPreferences" => Some(Self::OpenPreferences),
+            "SaveConflict" => Some(Self::SaveConflict),
+            "ConflictUndo" => Some(Self::ConflictUndo),
+            "ConflictRedo" => Some(Self::ConflictRedo),
+            "FindInDiff" => Some(Self::FindInDiff),
+            "RefreshRepo" => Some(Self::RefreshRepo),
+            "PerspectiveWorkingTree" => Some(Self::PerspectiveWorkingTree),
+            "PerspectiveLogGraph" => Some(Self::PerspectiveLogGraph),
+            "PerspectiveStandard" => Some(Self::PerspectiveStandard),
+            "PerspectiveConflictSolver" => Some(Self::PerspectiveConflictSolver),
+            "PerspectiveDeepGit" => Some(Self::PerspectiveDeepGit),
+            "PerspectiveHosting" => Some(Self::PerspectiveHosting),
+            "UndoGit" => Some(Self::UndoGit),
+            "ZoomIn" => Some(Self::ZoomIn),
+            "ZoomOut" => Some(Self::ZoomOut),
+            "ZoomReset" => Some(Self::ZoomReset),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        self.localized_label(&I18N_EN)
+    }
+
+    pub fn localized_label(self, tr: &I18n) -> &str {
+        match self {
+            Self::CommandPalette => tr.kb_action_command_palette,
+            Self::OpenCloneWizard => tr.kb_action_clone_wizard,
+            Self::OpenPreferences => tr.kb_action_preferences,
+            Self::SaveConflict => tr.kb_action_save_conflict,
+            Self::ConflictUndo => tr.kb_action_conflict_undo,
+            Self::ConflictRedo => tr.kb_action_conflict_redo,
+            Self::FindInDiff => tr.kb_action_find,
+            Self::RefreshRepo => tr.kb_action_refresh,
+            Self::PerspectiveWorkingTree => tr.persp_working_tree,
+            Self::PerspectiveLogGraph => tr.persp_log_window,
+            Self::PerspectiveStandard => tr.persp_standard_window,
+            Self::PerspectiveConflictSolver => tr.persp_conflict_solver,
+            Self::PerspectiveDeepGit => tr.persp_deepgit_blame,
+            Self::PerspectiveHosting => tr.persp_pull_requests,
+            Self::UndoGit => tr.kb_action_undo_git,
+            Self::ZoomIn => tr.kb_action_zoom_in,
+            Self::ZoomOut => tr.kb_action_zoom_out,
+            Self::ZoomReset => tr.kb_action_zoom_reset,
+        }
+    }
+
+    pub fn scope(self) -> ShortcutScope {
+        match self {
+            Self::SaveConflict | Self::ConflictUndo | Self::ConflictRedo => {
+                ShortcutScope::ConflictSolver
+            }
+            Self::UndoGit => ShortcutScope::Workspace,
+            _ => ShortcutScope::Global,
+        }
+    }
+
+    pub fn default_chord(self) -> KeyChord {
+        match self {
+            Self::CommandPalette => KeyChord::primary(ShortcutKey::P),
+            Self::OpenCloneWizard => KeyChord::primary_shift(ShortcutKey::O),
+            Self::OpenPreferences => KeyChord::primary(ShortcutKey::Comma),
+            Self::SaveConflict => KeyChord::primary(ShortcutKey::S),
+            Self::ConflictUndo => KeyChord::primary(ShortcutKey::Z),
+            Self::ConflictRedo => KeyChord::primary_shift(ShortcutKey::Z),
+            Self::FindInDiff => KeyChord::primary(ShortcutKey::F),
+            Self::RefreshRepo => KeyChord::plain(ShortcutKey::F5),
+            Self::PerspectiveWorkingTree => KeyChord::alt(ShortcutKey::Num1),
+            Self::PerspectiveLogGraph => KeyChord::alt(ShortcutKey::Num2),
+            Self::PerspectiveStandard => KeyChord::alt(ShortcutKey::Num3),
+            Self::PerspectiveConflictSolver => KeyChord::alt(ShortcutKey::Num4),
+            Self::PerspectiveDeepGit => KeyChord::alt(ShortcutKey::Num5),
+            Self::PerspectiveHosting => KeyChord::alt(ShortcutKey::Num6),
+            Self::UndoGit => KeyChord::primary(ShortcutKey::Z),
+            Self::ZoomIn => KeyChord::primary(ShortcutKey::Equals),
+            Self::ZoomOut => KeyChord::primary(ShortcutKey::Minus),
+            Self::ZoomReset => KeyChord::primary(ShortcutKey::Num0),
+        }
+    }
+}
+
+/// User-customizable keyboard shortcut table with resilient partial deserialization and scope-aware conflict checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KeybindingsConfig {
+    pub bindings: std::collections::BTreeMap<ShortcutAction, KeyChord>,
+}
+
+impl Default for KeybindingsConfig {
+    fn default() -> Self {
+        let mut bindings = std::collections::BTreeMap::new();
+        for &action in ShortcutAction::all() {
+            bindings.insert(action, action.default_chord());
+        }
+        Self { bindings }
+    }
+}
+
+impl<'de> Deserialize<'de> for KeybindingsConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawKeybindingsConfig {
+            #[serde(default)]
+            bindings: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+        }
+
+        let Some(raw) = Option::<RawKeybindingsConfig>::deserialize(deserializer)? else {
+            return Ok(Self::default());
+        };
+        let mut cfg = Self::default();
+        if let Some(bindings) = raw.bindings {
+            for (id, val) in bindings {
+                if let Some(action) = ShortcutAction::from_id(&id)
+                    && let Ok(chord) = serde_json::from_value::<KeyChord>(val)
+                {
+                    cfg.bindings.insert(action, chord);
+                }
+            }
+        }
+        Ok(cfg)
+    }
+}
+
+impl KeybindingsConfig {
+    pub fn get(&self, action: ShortcutAction) -> KeyChord {
+        self.bindings
+            .get(&action)
+            .copied()
+            .unwrap_or_else(|| action.default_chord())
+    }
+
+    pub fn set(&mut self, action: ShortcutAction, chord: KeyChord) {
+        self.bindings.insert(action, chord);
+    }
+
+    pub fn reset_action(&mut self, action: ShortcutAction) {
+        self.bindings.insert(action, action.default_chord());
+    }
+
+    pub fn reset_to_defaults(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn is_customized(&self, action: ShortcutAction) -> bool {
+        self.get(action) != action.default_chord()
+    }
+
+    pub fn ensure_defaults(&mut self) {
+        for &action in ShortcutAction::all() {
+            self.bindings
+                .entry(action)
+                .or_insert_with(|| action.default_chord());
+        }
+    }
+
+    pub fn find_conflicts(&self) -> Vec<(ShortcutAction, ShortcutAction, KeyChord)> {
+        let actions = ShortcutAction::all();
+        let mut conflicts = Vec::new();
+        for (i, &a) in actions.iter().enumerate() {
+            let chord_a = self.get(a);
+            for &b in &actions[i + 1..] {
+                if a.scope().overlaps(b.scope()) && chord_a == self.get(b) {
+                    conflicts.push((a, b, chord_a));
+                }
+            }
+        }
+        conflicts
+    }
+
+    pub fn conflicts_for(&self, action: ShortcutAction) -> Vec<ShortcutAction> {
+        let chord = self.get(action);
+        ShortcutAction::all()
+            .iter()
+            .copied()
+            .filter(|&other| {
+                other != action && action.scope().overlaps(other.scope()) && self.get(other) == chord
+            })
+            .collect()
+    }
+}
+
+/// Collapsible repository group folder metadata for the workspace sidebar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoGroupMeta {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
 /// Persistent application configuration stored in `~/.config/clevergit/config.json`.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct WorkspaceConfig {
@@ -1782,6 +2553,24 @@ pub struct WorkspaceConfig {
     pub layout: WorkspaceLayoutConfig,
     #[serde(default)]
     pub diff: DiffPreferencesConfig,
+    #[serde(default = "default_true")]
+    pub auto_fetch_enabled: bool,
+    #[serde(
+        default = "default_auto_fetch_interval_mins",
+        serialize_with = "serialize_auto_fetch_interval_mins",
+        deserialize_with = "deserialize_auto_fetch_interval_mins"
+    )]
+    pub auto_fetch_interval_mins: u32,
+    #[serde(
+        default = "default_ui_zoom",
+        serialize_with = "serialize_ui_zoom",
+        deserialize_with = "deserialize_ui_zoom"
+    )]
+    pub ui_zoom: f32,
+    #[serde(default)]
+    pub keybindings: KeybindingsConfig,
+    #[serde(default)]
+    pub repo_groups: Vec<RepoGroupMeta>,
 }
 
 impl std::fmt::Debug for WorkspaceConfig {
@@ -1810,6 +2599,11 @@ impl std::fmt::Debug for WorkspaceConfig {
             .field("coding_agent", &self.coding_agent)
             .field("layout", &self.layout)
             .field("diff", &self.diff)
+            .field("auto_fetch_enabled", &self.auto_fetch_enabled)
+            .field("auto_fetch_interval_mins", &self.auto_fetch_interval_mins)
+            .field("ui_zoom", &self.ui_zoom)
+            .field("keybindings", &self.keybindings)
+            .field("repo_groups", &self.repo_groups)
             .finish()
     }
 }
@@ -1848,6 +2642,11 @@ impl Default for WorkspaceConfig {
             coding_agent: CodingAgentConfig::default(),
             layout: WorkspaceLayoutConfig::default(),
             diff: DiffPreferencesConfig::default(),
+            auto_fetch_enabled: true,
+            auto_fetch_interval_mins: DEFAULT_AUTO_FETCH_INTERVAL_MINS,
+            ui_zoom: DEFAULT_UI_ZOOM,
+            keybindings: KeybindingsConfig::default(),
+            repo_groups: Vec::new(),
         }
     }
 }
@@ -1855,6 +2654,231 @@ impl Default for WorkspaceConfig {
 impl WorkspaceConfig {
     pub fn i18n(&self) -> &'static I18n {
         I18n::for_lang(self.language.resolve())
+    }
+
+    pub fn effective_auto_fetch_interval_mins(&self) -> u32 {
+        self.auto_fetch_interval_mins
+            .clamp(MIN_AUTO_FETCH_INTERVAL_MINS, MAX_AUTO_FETCH_INTERVAL_MINS)
+    }
+
+    pub fn effective_ui_zoom(&self) -> f32 {
+        if self.ui_zoom.is_finite() {
+            self.ui_zoom.clamp(MIN_UI_ZOOM, MAX_UI_ZOOM)
+        } else {
+            DEFAULT_UI_ZOOM
+        }
+    }
+
+    pub fn set_ui_zoom(&mut self, zoom: f32) -> f32 {
+        let clamped = if zoom.is_finite() {
+            ((zoom.clamp(MIN_UI_ZOOM, MAX_UI_ZOOM)) * 100.0).round() / 100.0
+        } else {
+            DEFAULT_UI_ZOOM
+        };
+        self.ui_zoom = clamped;
+        clamped
+    }
+
+    pub fn zoom_in(&mut self) -> f32 {
+        self.set_ui_zoom(self.effective_ui_zoom() + 0.1)
+    }
+
+    pub fn zoom_out(&mut self) -> f32 {
+        self.set_ui_zoom(self.effective_ui_zoom() - 0.1)
+    }
+
+    pub fn zoom_reset(&mut self) -> f32 {
+        self.ui_zoom = DEFAULT_UI_ZOOM;
+        DEFAULT_UI_ZOOM
+    }
+
+    pub fn ensure_repo_group(&mut self, name: &str) -> Option<String> {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        if let Some(existing) = self.repo_groups.iter_mut().find(|g| g.name.trim() == clean) {
+            if existing.name != clean {
+                existing.name = clean.to_string();
+            }
+        } else {
+            self.repo_groups.push(RepoGroupMeta {
+                name: clean.to_string(),
+                collapsed: false,
+            });
+        }
+        Some(clean.to_string())
+    }
+
+    pub fn rename_repo_group(&mut self, old_name: &str, new_name: &str) -> bool {
+        let old_clean = old_name.trim();
+        let new_clean = new_name.trim();
+        if old_clean.is_empty() || new_clean.is_empty() || old_clean == new_clean {
+            return false;
+        }
+        let target_exists = self.repo_groups.iter().any(|g| g.name.trim() == new_clean);
+        let mut touched = false;
+        if target_exists {
+            let before = self.repo_groups.len();
+            self.repo_groups.retain(|g| g.name.trim() != old_clean);
+            if self.repo_groups.len() != before {
+                touched = true;
+            }
+        } else {
+            for meta in &mut self.repo_groups {
+                if meta.name.trim() == old_clean {
+                    meta.name = new_clean.to_string();
+                    touched = true;
+                }
+            }
+        }
+        for repo in &mut self.repositories {
+            if repo.group.as_deref().map(str::trim) == Some(old_clean) {
+                repo.group = Some(new_clean.to_string());
+                touched = true;
+            }
+        }
+        if touched {
+            self.sync_repo_groups_from_repositories();
+        }
+        touched
+    }
+
+    pub fn delete_repo_group(&mut self, name: &str) -> bool {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        let before = self.repo_groups.len();
+        self.repo_groups.retain(|g| g.name.trim() != clean);
+        let mut changed = self.repo_groups.len() != before;
+        for repo in &mut self.repositories {
+            if repo.group.as_deref().map(str::trim) == Some(clean) {
+                repo.group = None;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn set_repo_group(&mut self, repo_path: &Path, group_name: Option<&str>) -> bool {
+        let normalized_group = group_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let canonical = repo_path.canonicalize().ok();
+        let mut updated = false;
+        for repo in &mut self.repositories {
+            let matches_path = repo.path == repo_path
+                || canonical
+                    .as_ref()
+                    .is_some_and(|c| repo.path == *c || repo.path.canonicalize().ok().as_ref() == Some(c));
+            if matches_path {
+                repo.group = normalized_group.clone();
+                updated = true;
+            }
+        }
+        if updated && let Some(ref g) = normalized_group {
+            self.ensure_repo_group(g);
+        }
+        updated
+    }
+
+    pub fn is_repo_group_collapsed(&self, name: &str) -> bool {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        self.repo_groups
+            .iter()
+            .find(|g| g.name.trim() == clean)
+            .is_some_and(|g| g.collapsed)
+    }
+
+    pub fn set_repo_group_collapsed(&mut self, name: &str, collapsed: bool) -> bool {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        let mut found = false;
+        for meta in &mut self.repo_groups {
+            if meta.name.trim() == clean {
+                meta.name = clean.to_string();
+                meta.collapsed = collapsed;
+                found = true;
+            }
+        }
+        if !found {
+            self.repo_groups.push(RepoGroupMeta {
+                name: clean.to_string(),
+                collapsed,
+            });
+        }
+        true
+    }
+
+    pub fn toggle_repo_group_collapsed(&mut self, name: &str) -> bool {
+        let next = !self.is_repo_group_collapsed(name);
+        self.set_repo_group_collapsed(name, next);
+        next
+    }
+
+    pub fn all_repo_group_names(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for g in &self.repo_groups {
+            let clean = g.name.trim();
+            if !clean.is_empty() && !out.iter().any(|existing| existing == clean) {
+                out.push(clean.to_string());
+            }
+        }
+        for repo in &self.repositories {
+            if let Some(clean) = repo.group.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && !out.iter().any(|existing| existing == clean)
+            {
+                out.push(clean.to_string());
+            }
+        }
+        out
+    }
+
+    pub fn repositories_in_group(&self, group_name: Option<&str>) -> Vec<&RepositoryEntry> {
+        let target = group_name.map(str::trim).filter(|s| !s.is_empty());
+        self.repositories
+            .iter()
+            .filter(|r| r.group.as_deref().map(str::trim).filter(|s| !s.is_empty()) == target)
+            .collect()
+    }
+
+    fn sync_repo_groups_from_repositories(&mut self) {
+        let mut normalized: Vec<RepoGroupMeta> = Vec::with_capacity(self.repo_groups.len());
+        for g in &self.repo_groups {
+            let clean = g.name.trim();
+            if !clean.is_empty() && !normalized.iter().any(|existing| existing.name == clean) {
+                normalized.push(RepoGroupMeta {
+                    name: clean.to_string(),
+                    collapsed: g.collapsed,
+                });
+            }
+        }
+        self.repo_groups = normalized;
+
+        for repo in &mut self.repositories {
+            repo.group = repo
+                .group
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+
+        let extra: Vec<String> = self
+            .repositories
+            .iter()
+            .filter_map(|r| r.group.clone())
+            .collect();
+        for name in extra {
+            self.ensure_repo_group(&name);
+        }
     }
 
     pub fn config_file_path() -> PathBuf {
@@ -1867,9 +2891,13 @@ impl WorkspaceConfig {
     }
 
     pub fn load_from(path: &Path, store: &dyn SecretStore) -> Self {
-        if let Ok(text) = fs::read_to_string(path)
-            && let Ok(mut cfg) = serde_json::from_str::<Self>(&text)
-        {
+        let Ok(raw_bytes) = fs::read(path) else {
+            return Self::default();
+        };
+        let parsed_cfg = std::str::from_utf8(&raw_bytes)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Self>(text).ok());
+        if let Some(mut cfg) = parsed_cfg {
             let mut needs_disk_rewrite = cfg.schema_version < CURRENT_CONFIG_SCHEMA_VERSION;
             let mut all_secrets_migrated = true;
 
@@ -1890,14 +2918,64 @@ impl WorkspaceConfig {
                 cfg.ai.api_key = secret;
             }
 
-            // Migrate or hydrate hosting account tokens & refresh_tokens
+            // Migrate or hydrate hosting account tokens & refresh_tokens (including stable account_id migration)
             for acct in &mut cfg.hosting_accounts {
+                let legacy_tok_key = acct.legacy_keyring_account_key();
+                let legacy_ref_key = acct.legacy_keyring_refresh_account_key();
+                let fallback_keys = acct.legacy_fallback_account_keys();
+                let had_stable_id = !acct.account_id.trim().is_empty();
+
+                if acct.token.trim().is_empty() {
+                    let cur_key = acct.keyring_account_key();
+                    if let Ok(Some(secret)) = store.get_secret(&cur_key) {
+                        acct.token = secret;
+                    } else if cur_key != legacy_tok_key
+                        && let Ok(Some(secret)) = store.get_secret(&legacy_tok_key)
+                    {
+                        acct.token = secret;
+                    } else {
+                        for fk in &fallback_keys {
+                            if let Ok(Some(secret)) = store.get_secret(fk) {
+                                acct.token = secret;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if acct.refresh_token.trim().is_empty() {
+                    let cur_ref = acct.keyring_refresh_account_key();
+                    if let Ok(Some(secret)) = store.get_secret(&cur_ref) {
+                        acct.refresh_token = secret;
+                    } else if cur_ref != legacy_ref_key
+                        && let Ok(Some(secret)) = store.get_secret(&legacy_ref_key)
+                    {
+                        acct.refresh_token = secret;
+                    } else {
+                        for fk in &fallback_keys {
+                            let fk_ref = format!("{fk}/refresh_token");
+                            if let Ok(Some(secret)) = store.get_secret(&fk_ref) {
+                                acct.refresh_token = secret;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                acct.ensure_account_id();
+                if !had_stable_id {
+                    needs_disk_rewrite = true;
+                }
+
                 let key = acct.keyring_account_key();
                 if !acct.token.trim().is_empty() {
                     let secret = acct.token.trim().to_string();
                     match store.set_secret(&key, &secret) {
                         Ok(()) => {
                             acct.token = secret;
+                            if key != legacy_tok_key {
+                                let _ = store.delete_secret(&legacy_tok_key);
+                            }
                             needs_disk_rewrite = true;
                         }
                         Err(err) => {
@@ -1905,8 +2983,6 @@ impl WorkspaceConfig {
                             all_secrets_migrated = false;
                         }
                     }
-                } else if let Ok(Some(secret)) = store.get_secret(&key) {
-                    acct.token = secret;
                 }
 
                 let refresh_key = acct.keyring_refresh_account_key();
@@ -1915,6 +2991,9 @@ impl WorkspaceConfig {
                     match store.set_secret(&refresh_key, &secret) {
                         Ok(()) => {
                             acct.refresh_token = secret;
+                            if refresh_key != legacy_ref_key {
+                                let _ = store.delete_secret(&legacy_ref_key);
+                            }
                             needs_disk_rewrite = true;
                         }
                         Err(err) => {
@@ -1922,30 +3001,40 @@ impl WorkspaceConfig {
                             all_secrets_migrated = false;
                         }
                     }
-                } else if let Ok(Some(secret)) = store.get_secret(&refresh_key) {
-                    acct.refresh_token = secret;
                 }
             }
 
             // Hydrate or migrate Jira API token
             if !cfg.jira.api_token.trim().is_empty() {
                 let secret = cfg.jira.api_token.trim().to_string();
-                if store.set_secret("jira/api_token", &secret).is_ok() {
-                    cfg.jira.api_token = secret;
-                    needs_disk_rewrite = true;
+                match store.set_secret(JIRA_API_TOKEN_ACCOUNT, &secret) {
+                    Ok(()) => {
+                        cfg.jira.api_token = secret;
+                        needs_disk_rewrite = true;
+                    }
+                    Err(err) => {
+                        eprintln!("Keyring migration warning ({JIRA_API_TOKEN_ACCOUNT}): {err}");
+                        all_secrets_migrated = false;
+                    }
                 }
-            } else if let Ok(Some(secret)) = store.get_secret("jira/api_token") {
+            } else if let Ok(Some(secret)) = store.get_secret(JIRA_API_TOKEN_ACCOUNT) {
                 cfg.jira.api_token = secret;
             }
 
             // Hydrate or migrate CI connector API tokens
             for (idx, ci) in cfg.ci_connectors.iter_mut().enumerate() {
-                let ci_key = format!("ci_connector/{idx}/{}", ci.name.trim());
+                let ci_key = ci_connector_account_key(idx, &ci.name);
                 if !ci.api_token.trim().is_empty() {
                     let secret = ci.api_token.trim().to_string();
-                    if store.set_secret(&ci_key, &secret).is_ok() {
-                        ci.api_token = secret;
-                        needs_disk_rewrite = true;
+                    match store.set_secret(&ci_key, &secret) {
+                        Ok(()) => {
+                            ci.api_token = secret;
+                            needs_disk_rewrite = true;
+                        }
+                        Err(err) => {
+                            eprintln!("Keyring migration warning ({ci_key}): {err}");
+                            all_secrets_migrated = false;
+                        }
                     }
                 } else if let Ok(Some(secret)) = store.get_secret(&ci_key) {
                     ci.api_token = secret;
@@ -1971,7 +3060,34 @@ impl WorkspaceConfig {
             if cfg.ai.reword_prompt.trim().is_empty() {
                 cfg.ai.reword_prompt = default_reword_prompt();
             }
+            cfg.auto_fetch_interval_mins = cfg.effective_auto_fetch_interval_mins();
+            cfg.ui_zoom = cfg.effective_ui_zoom();
+            cfg.keybindings.ensure_defaults();
+            cfg.sync_repo_groups_from_repositories();
             return cfg;
+        }
+
+        // Non-empty unreadable/corrupt config: preserve backup at `<path>.corrupt` before falling back
+        if !raw_bytes.is_empty() {
+            let mut backup_os = path.as_os_str().to_os_string();
+            backup_os.push(".corrupt");
+            let backup_path = PathBuf::from(backup_os);
+            match fs::copy(path, &backup_path) {
+                Ok(_) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o600));
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Failed to back up corrupt config '{}' to '{}': {err}",
+                        path.display(),
+                        backup_path.display()
+                    );
+                }
+            }
         }
         Self::default()
     }
@@ -1983,7 +3099,11 @@ impl WorkspaceConfig {
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent_dir)?;
 
-        let json = serde_json::to_string_pretty(self)?;
+        let mut normalized = self.clone();
+        normalized.auto_fetch_interval_mins = normalized.effective_auto_fetch_interval_mins();
+        normalized.ui_zoom = normalized.effective_ui_zoom();
+        normalized.sync_repo_groups_from_repositories();
+        let json = serde_json::to_string_pretty(&normalized)?;
         let mut tmp = tempfile::Builder::new()
             .prefix(".config.json.tmp.")
             .tempfile_in(parent_dir)?;
@@ -2015,8 +3135,17 @@ impl WorkspaceConfig {
     pub fn save_to(&self, path: &Path, store: &dyn SecretStore) -> Result<()> {
         self.write_config_file_atomic(path)?;
 
+        let mut first_err: Option<anyhow::Error> = None;
+        let mut record_res = |res: Result<()>| {
+            if let Err(err) = res
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        };
+
         if !self.ai.api_key.trim().is_empty() {
-            store.set_secret(AI_API_KEY_ACCOUNT, self.ai.api_key.trim())?;
+            record_res(store.set_secret(AI_API_KEY_ACCOUNT, self.ai.api_key.trim()));
         } else {
             let _ = store.delete_secret(AI_API_KEY_ACCOUNT);
         }
@@ -2024,32 +3153,35 @@ impl WorkspaceConfig {
         for acct in &self.hosting_accounts {
             let key = acct.keyring_account_key();
             if !acct.token.trim().is_empty() {
-                store.set_secret(&key, acct.token.trim())?;
+                record_res(store.set_secret(&key, acct.token.trim()));
             } else {
                 let _ = store.delete_secret(&key);
             }
             let refresh_key = acct.keyring_refresh_account_key();
             if !acct.refresh_token.trim().is_empty() {
-                store.set_secret(&refresh_key, acct.refresh_token.trim())?;
+                record_res(store.set_secret(&refresh_key, acct.refresh_token.trim()));
             } else {
                 let _ = store.delete_secret(&refresh_key);
             }
         }
 
         if !self.jira.api_token.trim().is_empty() {
-            let _ = store.set_secret("jira/api_token", self.jira.api_token.trim());
+            record_res(store.set_secret(JIRA_API_TOKEN_ACCOUNT, self.jira.api_token.trim()));
         } else {
-            let _ = store.delete_secret("jira/api_token");
+            let _ = store.delete_secret(JIRA_API_TOKEN_ACCOUNT);
         }
         for (idx, ci) in self.ci_connectors.iter().enumerate() {
-            let ci_key = format!("ci_connector/{idx}/{}", ci.name.trim());
+            let ci_key = ci_connector_account_key(idx, &ci.name);
             if !ci.api_token.trim().is_empty() {
-                let _ = store.set_secret(&ci_key, ci.api_token.trim());
+                record_res(store.set_secret(&ci_key, ci.api_token.trim()));
             } else {
                 let _ = store.delete_secret(&ci_key);
             }
         }
 
+        if let Some(err) = first_err {
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -2061,8 +3193,17 @@ impl WorkspaceConfig {
         acct: &HostingAccount,
         store: &dyn SecretStore,
     ) -> Result<()> {
-        store.delete_secret(&acct.keyring_account_key())?;
-        store.delete_secret(&acct.keyring_refresh_account_key())
+        let key = acct.keyring_account_key();
+        let ref_key = acct.keyring_refresh_account_key();
+        let legacy_key = acct.legacy_keyring_account_key();
+        let legacy_ref = acct.legacy_keyring_refresh_account_key();
+        store.delete_secret(&key)?;
+        store.delete_secret(&ref_key)?;
+        if legacy_key != key {
+            let _ = store.delete_secret(&legacy_key);
+            let _ = store.delete_secret(&legacy_ref);
+        }
+        Ok(())
     }
 
     pub fn select_or_insert_repository_in_memory(&mut self, path: &Path) -> PathBuf {
@@ -2125,6 +3266,7 @@ mod tests {
         let mut cfg = WorkspaceConfig::default();
         cfg.ai.api_key = "sk-super-secret-999".to_string();
         cfg.hosting_accounts.push(HostingAccount {
+            account_id: String::new(),
             kind: HostingProviderKind::GitHub,
             provider_name: "GitHub".to_string(),
             host_url: "https://github.com".to_string(),
@@ -2184,6 +3326,7 @@ mod tests {
         cfg.ai.provider = AiProviderKind::OpenAi;
         cfg.ai.api_key = "sk-openai-test-secret".to_string();
         cfg.hosting_accounts.push(HostingAccount {
+            account_id: String::new(),
             kind: HostingProviderKind::GitHub,
             provider_name: "GitHub".to_string(),
             host_url: "https://github.com".to_string(),
@@ -2244,6 +3387,48 @@ mod tests {
         let after_del = WorkspaceConfig::load_from(&cfg_path, &store);
         assert!(after_del.hosting_accounts[0].token.is_empty());
         assert!(after_del.hosting_accounts[0].refresh_token.is_empty());
+    }
+
+    #[test]
+    fn test_stable_account_id_preserves_keyring_secrets_across_username_update() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        let store = MemorySecretStore::new();
+
+        let mut acct = HostingAccount {
+            account_id: String::new(),
+            kind: HostingProviderKind::Bitbucket,
+            provider_name: "Bitbucket".to_string(),
+            host_url: "https://bitbucket.org".to_string(),
+            username: "user@example.com".to_string(),
+            token: "bb_tok_initial".to_string(),
+            refresh_token: "bb_ref_initial".to_string(),
+            expires_at: Some(1_900_000_000),
+            verified: true,
+            last_status: "OK".to_string(),
+            use_for_git_https: true,
+        };
+        acct.ensure_account_id();
+        let stable_id = acct.account_id.clone();
+        assert!(!stable_id.is_empty());
+
+        let mut cfg = WorkspaceConfig::default();
+        cfg.hosting_accounts.push(acct);
+        cfg.save_to(&cfg_path, &store).expect("initial save");
+
+        // Simulate verify/OAuth updating username from email to login handle
+        let mut reloaded = WorkspaceConfig::load_from(&cfg_path, &store);
+        assert_eq!(reloaded.hosting_accounts[0].account_id, stable_id);
+        assert_eq!(reloaded.hosting_accounts[0].token, "bb_tok_initial");
+        reloaded.hosting_accounts[0].username = "new_bb_nickname".to_string();
+        reloaded.save_to(&cfg_path, &store).expect("save after username update");
+
+        // Reload again: secrets remain intact with zero orphaned entries
+        let after_rename = WorkspaceConfig::load_from(&cfg_path, &store);
+        assert_eq!(after_rename.hosting_accounts[0].username, "new_bb_nickname");
+        assert_eq!(after_rename.hosting_accounts[0].token, "bb_tok_initial");
+        assert_eq!(after_rename.hosting_accounts[0].refresh_token, "bb_ref_initial");
+        assert_eq!(store.len(), 2, "must keep exactly token + refresh_token without orphans");
     }
 
     #[test]
@@ -2838,11 +4023,75 @@ mod tests {
                 tr.files_discard_selected,
                 tr.dg_heatmap_legend,
                 tr.dnd_drop_repo_hint,
+                tr.pref_spell_enable,
+                tr.pref_spell_lang_mode,
+                tr.pref_spell_lang_follow_gui,
+                tr.pref_spell_lang_disabled,
+                tr.pref_spell_lang_specific,
+                tr.pref_spell_dic_path,
+                tr.pref_spell_ja_auto_disabled,
+                tr.commit_spell_toggle_tip,
+                tr.spell_ignore_word,
+                tr.hdr_undo_git_action,
+                tr.undo_nothing_to_undo,
+                tr.undo_applied_prefix,
+                tr.undo_failed,
+                tr.pref_auto_fetch_enable,
+                tr.pref_auto_fetch_interval,
+                tr.status_auto_fetch_active,
+                tr.help_about_version,
+                tr.os_open_terminal,
+                tr.os_reveal_file_manager,
+                tr.os_open_default_editor,
+                tr.prefs_page_keybindings,
+                tr.pref_ui_zoom_label,
+                tr.pref_kb_title,
+                tr.pref_kb_reset_defaults,
+                tr.pref_kb_conflict_warn,
+                tr.kb_action_clone_wizard,
+                tr.kb_action_preferences,
+                tr.kb_action_save_conflict,
+                tr.kb_action_conflict_undo,
+                tr.kb_action_conflict_redo,
+                tr.commit_no_verify,
+                tr.commit_load_template,
+                tr.commit_co_authors,
+                tr.welcome_title,
+                tr.welcome_btn_clone,
+                tr.pref_ai_follow_gui_lang,
+                tr.pref_ai_manual_lang_override,
+                tr.log_pickaxe_label,
+                tr.log_load_more_500,
+                tr.log_load_all,
+                tr.patch_dialog_title,
+                tr.img_diff_mode_sbs,
+                tr.img_diff_mode_swipe,
+                tr.img_diff_mode_onion,
+                tr.img_diff_mode_pixel,
+                tr.pr_inline_add_comment,
+                tr.pr_review_submit_btn,
+                tr.sb_new_group,
+                tr.sb_fetch_all_repos,
+                tr.stacks_title,
+                tr.stacks_cascade_rebase,
+                tr.ssh_mgr_title,
+                tr.ssh_mgr_gen_btn,
+                tr.clone_chk_partial_blobless,
+                tr.clone_chk_sparse_cone,
+                tr.mono_title,
+                tr.mono_sparse_init_cone,
+                tr.mono_fsmonitor_toggle,
             ];
             for val in required_non_empty {
                 assert!(
                     !val.trim().is_empty(),
                     "Empty I18n field for language {lang:?}"
+                );
+            }
+            for action in ShortcutAction::all() {
+                assert!(
+                    !action.localized_label(tr).trim().is_empty(),
+                    "Empty localized shortcut label for {action:?} in {lang:?}"
                 );
             }
         }
@@ -2851,6 +4100,7 @@ mod tests {
     #[test]
     fn test_ai_settings_timeout_defaults_and_legacy_deserialization() {
         let legacy: AiSettings = serde_json::from_str("{}").expect("empty AiSettings parses");
+        assert!(legacy.follow_gui_language);
         assert_eq!(legacy.timeout_ollama_secs, 30);
         assert_eq!(legacy.timeout_cloud_secs, 20);
         assert_eq!(legacy.timeout_agy_secs, 20);
@@ -2885,6 +4135,22 @@ mod tests {
     }
 
     #[test]
+    fn test_ai_settings_follow_gui_language_and_manual_override() {
+        let mut ai = AiSettings::default();
+        assert!(ai.follow_gui_language);
+        assert_eq!(ai.effective_commit_language(AppLanguage::Italian), "ita");
+        assert_eq!(ai.effective_commit_language(AppLanguage::Japanese), "jpn");
+        assert_eq!(ai.effective_commit_language(AppLanguage::German), "deu");
+
+        ai.follow_gui_language = false;
+        ai.commit_language = "  es  ".to_string();
+        assert_eq!(ai.effective_commit_language(AppLanguage::Italian), "es");
+
+        ai.commit_language = "   ".to_string();
+        assert_eq!(ai.effective_commit_language(AppLanguage::Italian), "en");
+    }
+
+    #[test]
     fn test_ai_settings_debug_redacts_api_key_with_new_fields() {
         let ai = AiSettings {
             api_key: "sk-secret-timeout-test".into(),
@@ -2895,8 +4161,149 @@ mod tests {
         let dbg = format!("{ai:?}");
         assert!(dbg.contains("[REDACTED]"));
         assert!(!dbg.contains("sk-secret-timeout-test"));
+        assert!(dbg.contains("follow_gui_language: true"));
         assert!(dbg.contains("timeout_ollama_secs: 45"));
         assert!(dbg.contains("timeout_cloud_secs: 25"));
+    }
+
+    #[test]
+    fn test_auto_fetch_and_ui_zoom_clamping_and_load_normalization() {
+        let mut cfg = WorkspaceConfig::default();
+        assert!(cfg.auto_fetch_enabled);
+        assert_eq!(cfg.auto_fetch_interval_mins, DEFAULT_AUTO_FETCH_INTERVAL_MINS);
+        assert_eq!(cfg.ui_zoom, DEFAULT_UI_ZOOM);
+
+        cfg.auto_fetch_interval_mins = 0;
+        assert_eq!(cfg.effective_auto_fetch_interval_mins(), MIN_AUTO_FETCH_INTERVAL_MINS);
+        cfg.auto_fetch_interval_mins = 999;
+        assert_eq!(cfg.effective_auto_fetch_interval_mins(), MAX_AUTO_FETCH_INTERVAL_MINS);
+
+        assert_eq!(cfg.zoom_in(), 1.1);
+        assert_eq!(cfg.zoom_out(), 1.0);
+        assert_eq!(cfg.set_ui_zoom(0.1), MIN_UI_ZOOM);
+        assert_eq!(cfg.set_ui_zoom(5.0), MAX_UI_ZOOM);
+        assert_eq!(cfg.set_ui_zoom(f32::NAN), DEFAULT_UI_ZOOM);
+        assert_eq!(cfg.zoom_in(), 1.1);
+        assert_eq!(cfg.zoom_reset(), DEFAULT_UI_ZOOM);
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        fs::write(
+            &cfg_path,
+            r#"{
+                "schema_version": 2,
+                "auto_fetch_enabled": false,
+                "auto_fetch_interval_mins": 500,
+                "ui_zoom": 9.5
+            }"#,
+        )
+        .expect("write config");
+        let store = MemorySecretStore::new();
+        let loaded = WorkspaceConfig::load_from(&cfg_path, &store);
+        assert!(!loaded.auto_fetch_enabled);
+        assert_eq!(loaded.auto_fetch_interval_mins, MAX_AUTO_FETCH_INTERVAL_MINS);
+        assert_eq!(loaded.ui_zoom, MAX_UI_ZOOM);
+    }
+
+    #[test]
+    fn test_keybindings_scope_conflicts_partial_json_and_reset() {
+        let mut kb = KeybindingsConfig::default();
+        assert!(kb.find_conflicts().is_empty(), "Defaults must have zero conflicts");
+        assert_eq!(kb.get(ShortcutAction::ConflictUndo), kb.get(ShortcutAction::UndoGit));
+        assert!(kb.conflicts_for(ShortcutAction::UndoGit).is_empty());
+
+        // Global vs Workspace conflict IS detected
+        kb.set(ShortcutAction::CommandPalette, KeyChord::primary(ShortcutKey::Z));
+        let conflicts = kb.find_conflicts();
+        assert!(!conflicts.is_empty());
+        assert!(kb.conflicts_for(ShortcutAction::UndoGit).contains(&ShortcutAction::CommandPalette));
+        assert!(kb.is_customized(ShortcutAction::CommandPalette));
+
+        kb.reset_action(ShortcutAction::CommandPalette);
+        assert!(!kb.is_customized(ShortcutAction::CommandPalette));
+        assert!(kb.find_conflicts().is_empty());
+
+        kb.set(ShortcutAction::RefreshRepo, KeyChord::plain(ShortcutKey::F6));
+        kb.reset_to_defaults();
+        assert_eq!(kb.get(ShortcutAction::RefreshRepo), ShortcutAction::RefreshRepo.default_chord());
+
+        // Resilient partial deserialization ignores unknown action keys and fills missing defaults
+        let partial: KeybindingsConfig = serde_json::from_str(
+            r#"{
+                "bindings": {
+                    "CommandPalette": { "primary": true, "shift": true, "alt": false, "key": "K" },
+                    "FutureUnknownAction": { "primary": true, "key": "X" }
+                }
+            }"#,
+        )
+        .expect("partial keybindings parse");
+        assert_eq!(
+            partial.get(ShortcutAction::CommandPalette),
+            KeyChord::primary_shift(ShortcutKey::K)
+        );
+        assert_eq!(
+            partial.get(ShortcutAction::OpenPreferences),
+            ShortcutAction::OpenPreferences.default_chord()
+        );
+        assert_eq!(
+            KeyChord::primary_shift(ShortcutKey::K).format_for_platform(false),
+            "Ctrl+Shift+K"
+        );
+        assert_eq!(
+            KeyChord::primary(ShortcutKey::Comma).format_for_platform(true),
+            "⌘,"
+        );
+    }
+
+    #[test]
+    fn test_repo_groups_crud_and_schema_v2_roundtrip() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let repo_a = dir.path().join("repo_a");
+        let repo_b = dir.path().join("repo_b");
+        fs::create_dir_all(&repo_a).expect("mkdir a");
+        fs::create_dir_all(&repo_b).expect("mkdir b");
+
+        let mut cfg = WorkspaceConfig::default();
+        let can_a = cfg.select_or_insert_repository_in_memory(&repo_a);
+        let can_b = cfg.select_or_insert_repository_in_memory(&repo_b);
+
+        assert_eq!(cfg.ensure_repo_group("  "), None);
+        assert_eq!(cfg.ensure_repo_group("Work"), Some("Work".to_string()));
+        assert!(cfg.set_repo_group(&can_a, Some("Work")));
+        assert!(cfg.set_repo_group(&can_b, Some("Personal")));
+        assert_eq!(cfg.all_repo_group_names(), vec!["Work", "Personal"]);
+        assert_eq!(cfg.repositories_in_group(Some("Work")).len(), 1);
+        assert_eq!(cfg.repositories_in_group(None).len(), 0);
+
+        assert!(!cfg.is_repo_group_collapsed("Work"));
+        assert!(cfg.toggle_repo_group_collapsed("Work"));
+        assert!(cfg.is_repo_group_collapsed("Work"));
+
+        assert!(cfg.rename_repo_group("Work", "Client"));
+        assert_eq!(cfg.repositories_in_group(Some("Client")).len(), 1);
+        assert_eq!(cfg.repositories_in_group(Some("Work")).len(), 0);
+
+        // Merging rename into existing group deduplicates repo_groups
+        assert!(cfg.rename_repo_group("Client", "Personal"));
+        assert_eq!(cfg.all_repo_group_names(), vec!["Personal"]);
+        assert_eq!(cfg.repositories_in_group(Some("Personal")).len(), 2);
+
+        // Deleting group ungroups repos without deleting them
+        assert!(cfg.delete_repo_group("Personal"));
+        assert!(cfg.all_repo_group_names().is_empty());
+        assert_eq!(cfg.repositories.len(), 2);
+        assert_eq!(cfg.repositories_in_group(None).len(), 2);
+
+        // Roundtrip persistence with schema_version == 2
+        assert!(cfg.set_repo_group(&can_a, Some("OSS")));
+        cfg.set_repo_group_collapsed("OSS", true);
+        let cfg_path = dir.path().join("config.json");
+        let store = MemorySecretStore::new();
+        cfg.save_to(&cfg_path, &store).expect("save config");
+        let loaded = WorkspaceConfig::load_from(&cfg_path, &store);
+        assert_eq!(loaded.schema_version, CURRENT_CONFIG_SCHEMA_VERSION);
+        assert!(loaded.is_repo_group_collapsed("OSS"));
+        assert_eq!(loaded.repositories_in_group(Some("OSS")).len(), 1);
     }
 
     #[test]
@@ -2936,6 +4343,303 @@ mod tests {
         assert_eq!(
             HostingProviderKind::Bitbucket.default_api_url("http://127.0.0.1:7990"),
             "http://127.0.0.1:7990/rest/api/1.0"
+        );
+    }
+
+    #[test]
+    fn test_keybindings_resilient_against_unknown_keys_malformed_chords_and_null() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        let store = MemorySecretStore::new();
+
+        fs::write(
+            &cfg_path,
+            r#"{
+                "schema_version": 2,
+                "dark_mode": true,
+                "keybindings": {
+                    "bindings": {
+                        "CommandPalette": { "primary": true, "shift": true, "alt": false, "key": "K" },
+                        "FutureAction": { "primary": true, "shift": false, "alt": false, "key": "Backtick" },
+                        "OpenPreferences": { "primary": true, "shift": false, "alt": false, "key": "HyperF24" },
+                        "ZoomIn": "bad-chord-shape"
+                    }
+                }
+            }"#,
+        )
+        .expect("write config");
+
+        let loaded = WorkspaceConfig::load_from(&cfg_path, &store);
+        assert!(loaded.dark_mode, "WorkspaceConfig must not reset to default");
+        assert_eq!(
+            loaded.keybindings.get(ShortcutAction::CommandPalette),
+            KeyChord::primary_shift(ShortcutKey::K)
+        );
+        assert_eq!(
+            loaded.keybindings.get(ShortcutAction::OpenPreferences),
+            ShortcutAction::OpenPreferences.default_chord()
+        );
+        assert_eq!(
+            loaded.keybindings.get(ShortcutAction::ZoomIn),
+            ShortcutAction::ZoomIn.default_chord()
+        );
+
+        fs::write(
+            &cfg_path,
+            r#"{
+                "schema_version": 2,
+                "dark_mode": true,
+                "keybindings": null
+            }"#,
+        )
+        .expect("write null keybindings config");
+        let loaded_null = WorkspaceConfig::load_from(&cfg_path, &store);
+        assert!(loaded_null.dark_mode);
+        assert_eq!(loaded_null.keybindings, KeybindingsConfig::default());
+    }
+
+    #[test]
+    fn test_ui_zoom_and_auto_fetch_interval_nan_infinity_null_and_negative_resilience() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let repo_dir = dir.path().join("sample_repo");
+        fs::create_dir_all(&repo_dir).expect("mkdir repo");
+        let cfg_path = dir.path().join("config.json");
+        let store = MemorySecretStore::new();
+
+        for bad_zoom in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut cfg = WorkspaceConfig {
+                dark_mode: true,
+                ui_zoom: bad_zoom,
+                auto_fetch_interval_mins: 0,
+                ..Default::default()
+            };
+            cfg.select_or_insert_repository_in_memory(&repo_dir);
+            cfg.save_to(&cfg_path, &store).expect("save config");
+
+            let raw = fs::read_to_string(&cfg_path).expect("read saved config");
+            assert!(!raw.contains("\"ui_zoom\": null"), "Must not emit null ui_zoom: {raw}");
+
+            let loaded = WorkspaceConfig::load_from(&cfg_path, &store);
+            assert!(loaded.dark_mode);
+            assert_eq!(loaded.repositories.len(), 1);
+            assert_eq!(loaded.ui_zoom, DEFAULT_UI_ZOOM);
+            assert_eq!(loaded.auto_fetch_interval_mins, MIN_AUTO_FETCH_INTERVAL_MINS);
+        }
+
+        fs::write(
+            &cfg_path,
+            r#"{
+                "schema_version": 2,
+                "dark_mode": true,
+                "ui_zoom": null,
+                "auto_fetch_interval_mins": null
+            }"#,
+        )
+        .expect("write null numeric config");
+        let loaded_null = WorkspaceConfig::load_from(&cfg_path, &store);
+        assert!(loaded_null.dark_mode);
+        assert_eq!(loaded_null.ui_zoom, DEFAULT_UI_ZOOM);
+        assert_eq!(
+            loaded_null.auto_fetch_interval_mins,
+            DEFAULT_AUTO_FETCH_INTERVAL_MINS
+        );
+
+        fs::write(
+            &cfg_path,
+            r#"{
+                "schema_version": 2,
+                "dark_mode": true,
+                "ui_zoom": -2.5,
+                "auto_fetch_interval_mins": -1
+            }"#,
+        )
+        .expect("write negative numeric config");
+        let loaded_neg = WorkspaceConfig::load_from(&cfg_path, &store);
+        assert!(loaded_neg.dark_mode);
+        assert_eq!(loaded_neg.ui_zoom, MIN_UI_ZOOM);
+        assert_eq!(
+            loaded_neg.auto_fetch_interval_mins,
+            MIN_AUTO_FETCH_INTERVAL_MINS
+        );
+    }
+
+    #[test]
+    fn test_repo_groups_trim_and_deduplicate_whitespace_variants() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let repo_dir = dir.path().join("work_repo");
+        fs::create_dir_all(&repo_dir).expect("mkdir repo");
+        let cfg_path = dir.path().join("config.json");
+        let store = MemorySecretStore::new();
+
+        let json = serde_json::json!({
+            "schema_version": 2,
+            "repositories": [
+                {
+                    "name": "work_repo",
+                    "path": repo_dir,
+                    "group": " Work ",
+                    "favorite": false
+                }
+            ],
+            "repo_groups": [
+                { "name": " Work ", "collapsed": true },
+                { "name": "Work", "collapsed": false },
+                { "name": "   ", "collapsed": true }
+            ]
+        });
+        fs::write(&cfg_path, serde_json::to_string_pretty(&json).expect("json"))
+            .expect("write config");
+
+        let mut loaded = WorkspaceConfig::load_from(&cfg_path, &store);
+        assert_eq!(
+            loaded.repo_groups,
+            vec![RepoGroupMeta {
+                name: "Work".to_string(),
+                collapsed: true,
+            }]
+        );
+        assert_eq!(loaded.repositories[0].group.as_deref(), Some("Work"));
+        assert!(loaded.is_repo_group_collapsed("Work"));
+        assert!(loaded.is_repo_group_collapsed(" Work "));
+        assert_eq!(loaded.all_repo_group_names(), vec!["Work"]);
+
+        // Renaming a nonexistent source into an existing group must return false
+        assert!(!loaded.rename_repo_group("DoesNotExist", "Work"));
+
+        assert!(loaded.delete_repo_group("Work"));
+        assert!(loaded.repo_groups.is_empty());
+        assert!(loaded.all_repo_group_names().is_empty());
+        assert_eq!(loaded.repositories[0].group, None);
+    }
+
+    #[test]
+    fn test_effective_kind_preserves_explicit_provider_on_custom_domain() {
+        let custom_gitlab = HostingAccount {
+            kind: HostingProviderKind::GitLab,
+            provider_name: "Acme Internal Forge".to_string(),
+            host_url: "https://code.acme.internal".to_string(),
+            ..HostingAccount::default()
+        };
+        assert_eq!(custom_gitlab.effective_kind(), HostingProviderKind::GitLab);
+
+        let custom_gitea = HostingAccount {
+            kind: HostingProviderKind::GiteaForgejo,
+            provider_name: "Engineering".to_string(),
+            host_url: "https://src.corp.example".to_string(),
+            ..HostingAccount::default()
+        };
+        assert_eq!(
+            custom_gitea.effective_kind(),
+            HostingProviderKind::GiteaForgejo
+        );
+
+        let generic_gitlab_upgrade = HostingAccount {
+            kind: HostingProviderKind::SelfHostedGit,
+            provider_name: "Self Hosted".to_string(),
+            host_url: "https://gitlab.com".to_string(),
+            ..HostingAccount::default()
+        };
+        assert_eq!(
+            generic_gitlab_upgrade.effective_kind(),
+            HostingProviderKind::GitLab
+        );
+
+        let generic_stays_generic = HostingAccount {
+            kind: HostingProviderKind::SelfHostedGit,
+            provider_name: "Custom Git".to_string(),
+            host_url: "https://code.acme.internal".to_string(),
+            ..HostingAccount::default()
+        };
+        assert_eq!(
+            generic_stays_generic.effective_kind(),
+            HostingProviderKind::SelfHostedGit
+        );
+    }
+
+    #[test]
+    fn test_jira_and_ci_keyring_migration_failure_preserves_disk_secrets() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "ai": {
+                "provider": "OpenAi",
+                "model": "gpt-5.4-mini",
+                "api_key": "sk-ai-ok"
+            },
+            "jira": {
+                "enabled": true,
+                "base_url": "https://acme.atlassian.net",
+                "email_or_username": "dev@acme.com",
+                "api_token": "jira-secret-tok-777",
+                "project_key": "ENG"
+            },
+            "ci_connectors": [
+                {
+                    "name": "Prod Jenkins",
+                    "kind": "Jenkins",
+                    "base_url": "https://ci.acme.com",
+                    "username": "ci",
+                    "api_token": "jenkins-secret-tok-888"
+                }
+            ]
+        }"#;
+        fs::write(&cfg_path, legacy_json).expect("write legacy config");
+
+        let store = MemorySecretStore::new();
+        // Fail ONLY on jira/* while ai/api_key succeeds: disk MUST NOT be scrubbed!
+        store.set_fail_on_write_prefix(Some("jira/"));
+        let loaded_jira_fail = WorkspaceConfig::load_from(&cfg_path, &store);
+        assert_eq!(loaded_jira_fail.jira.api_token, "jira-secret-tok-777");
+        assert_eq!(
+            loaded_jira_fail.ci_connectors[0].api_token,
+            "jenkins-secret-tok-888"
+        );
+        let disk_after_jira_fail = fs::read_to_string(&cfg_path).expect("read config");
+        assert!(disk_after_jira_fail.contains("jira-secret-tok-777"));
+        assert!(disk_after_jira_fail.contains("jenkins-secret-tok-888"));
+
+        // Fail ONLY on ci_connector/* while ai & jira succeed: disk MUST NOT be scrubbed!
+        store.set_fail_on_write_prefix(Some("ci_connector/"));
+        let loaded_ci_fail = WorkspaceConfig::load_from(&cfg_path, &store);
+        assert_eq!(
+            loaded_ci_fail.ci_connectors[0].api_token,
+            "jenkins-secret-tok-888"
+        );
+        let disk_after_ci_fail = fs::read_to_string(&cfg_path).expect("read config");
+        assert!(disk_after_ci_fail.contains("jenkins-secret-tok-888"));
+
+        // Once keyring succeeds for all secrets, config.json is atomically scrubbed
+        store.set_fail_on_write_prefix(None);
+        let migrated = WorkspaceConfig::load_from(&cfg_path, &store);
+        assert_eq!(migrated.jira.api_token, "jira-secret-tok-777");
+        assert_eq!(migrated.ci_connectors[0].api_token, "jenkins-secret-tok-888");
+        let disk_after_ok = fs::read_to_string(&cfg_path).expect("read scrubbed config");
+        assert!(!disk_after_ok.contains("jira-secret-tok-777"));
+        assert!(!disk_after_ok.contains("jenkins-secret-tok-888"));
+    }
+
+    #[test]
+    fn test_corrupt_config_backed_up_to_dot_corrupt_before_default() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        let backup_path = dir.path().join("config.json.corrupt");
+        let store = MemorySecretStore::new();
+
+        // Empty 0-byte file does not create a .corrupt backup
+        fs::write(&cfg_path, b"").expect("write empty");
+        let _ = WorkspaceConfig::load_from(&cfg_path, &store);
+        assert!(!backup_path.exists());
+
+        // Non-empty malformed JSON is preserved in config.json.corrupt
+        let broken = "{\n  \"dark_mode\": true,\n  \"ui_zoom\": 1.25,\n  TRAILING_SYNTAX_ERR";
+        fs::write(&cfg_path, broken).expect("write corrupt config");
+        let fallback = WorkspaceConfig::load_from(&cfg_path, &store);
+        assert_eq!(fallback.schema_version, CURRENT_CONFIG_SCHEMA_VERSION);
+        assert!(backup_path.exists(), "expected config.json.corrupt backup");
+        assert_eq!(
+            fs::read_to_string(&backup_path).expect("read backup"),
+            broken
         );
     }
 }

@@ -1,4 +1,4 @@
-use cg_core::{I18n, WindowPerspective};
+use cg_core::I18n;
 use cg_git::FileChangeKind;
 use eframe::egui::{
     self, Align, Align2, CornerRadius, FontFamily, FontId, Key, Layout, Order, Rect, RichText,
@@ -11,7 +11,7 @@ use crate::theme::fonts::{measure_text_width, truncate_text_to_width};
 use crate::theme::palette::{dock_header_bg, on_dark_badge, panel_border_color};
 use crate::theme::to_color32;
 use crate::widgets::file_table::{
-    FileDragPayload, FileTableAction, render_three_col_file_table_multi,
+    FileDragPayload, FileTableAction, is_purely_staged_file, render_three_col_file_table_multi,
 };
 use crate::widgets::splitter::{
     interact_and_paint_splitter, measure_button_width, render_tile_header_grip,
@@ -214,14 +214,54 @@ impl CleverGitApp {
         }
     }
 
+    pub(crate) fn effective_staged_for_path(&self, path: &str, is_staged_table: bool) -> bool {
+        is_staged_table
+            || (!self.config.file_filter.split_staged_table
+                && self
+                    .snapshot
+                    .files
+                    .iter()
+                    .find(|f| f.path == path)
+                    .is_some_and(is_purely_staged_file))
+    }
+
     fn render_files_batch_strip(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, tr: &'static I18n) {
         let count = self.selection.selected_file_paths.len();
-        let staged_ctx = if self.config.file_filter.split_staged_table {
-            self.selection.files_focus_staged.unwrap_or(self.selection.selected_file_staged)
-        } else {
-            false
-        };
-        let paths: Vec<String> = self.selection.selected_file_paths.iter().cloned().collect();
+        let (stage_paths, unstage_paths): (Vec<String>, Vec<String>) =
+            if self.config.file_filter.split_staged_table {
+                let staged_ctx = self
+                    .selection
+                    .files_focus_staged
+                    .unwrap_or(self.selection.selected_file_staged);
+                let paths: Vec<String> = self.selection.selected_file_paths.iter().cloned().collect();
+                if staged_ctx {
+                    (Vec::new(), paths)
+                } else {
+                    (paths, Vec::new())
+                }
+            } else {
+                let st = self
+                    .selection
+                    .selected_file_paths
+                    .iter()
+                    .filter(|p| {
+                        self.snapshot.files.iter().any(|f| {
+                            &f.path == *p
+                                && !f.is_unchanged()
+                                && (f.worktree_status != FileChangeKind::Clean || f.is_conflicted)
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                let unst = self
+                    .selection
+                    .selected_file_paths
+                    .iter()
+                    .filter(|p| self.snapshot.files.iter().any(|f| &f.path == *p && f.is_staged()))
+                    .cloned()
+                    .collect();
+                (st, unst)
+            };
         egui::Frame::NONE
             .fill(to_color32(self.palette.bg_secondary))
             .inner_margin(egui::Margin::symmetric(8, 2))
@@ -234,7 +274,8 @@ impl CleverGitApp {
                             .size(11.0)
                             .color(to_color32(self.palette.accent)),
                     );
-                    if !staged_ctx {
+                    if !stage_paths.is_empty() {
+                        let st_n = stage_paths.len();
                         let st_btn = ui.small_button(tr.files_stage_selected);
                         apply_accessible_button(&st_btn, tr.files_stage_selected, None, true);
                         if st_btn.has_focus() {
@@ -247,14 +288,16 @@ impl CleverGitApp {
                                 ctx,
                                 LocalGitOp::StageFiles {
                                     repo,
-                                    paths: paths.clone(),
+                                    paths: stage_paths,
                                 },
                                 tr.files_stage_selected,
-                                format!("{} ({count})", tr.tb_stage),
+                                format!("{} ({st_n})", tr.tb_stage),
                                 MutationPostHint::None,
                             );
                         }
-                    } else {
+                    }
+                    if !unstage_paths.is_empty() {
+                        let un_n = unstage_paths.len();
                         let un_btn = ui.small_button(tr.files_unstage_selected);
                         apply_accessible_button(&un_btn, tr.files_unstage_selected, None, true);
                         if un_btn.has_focus() {
@@ -267,10 +310,10 @@ impl CleverGitApp {
                                 ctx,
                                 LocalGitOp::UnstageFiles {
                                     repo,
-                                    paths: paths.clone(),
+                                    paths: unstage_paths,
                                 },
                                 tr.files_unstage_selected,
-                                format!("{} ({count})", tr.tb_unstage),
+                                format!("{} ({un_n})", tr.tb_unstage),
                                 MutationPostHint::None,
                             );
                         }
@@ -331,7 +374,7 @@ impl CleverGitApp {
             return;
         }
 
-        let (up, down, shift, space, enter, select_all) = ctx.input(|i| {
+        let (up, down, shift, space, enter, delete_key, select_all) = ctx.input(|i| {
             let primary = i.modifiers.ctrl || i.modifiers.command;
             (
                 i.key_pressed(Key::ArrowUp),
@@ -339,9 +382,15 @@ impl CleverGitApp {
                 i.modifiers.shift,
                 i.key_pressed(Key::Space),
                 i.key_pressed(Key::Enter),
+                i.key_pressed(Key::Delete),
                 primary && i.key_pressed(Key::A),
             )
         });
+
+        if delete_key {
+            self.confirm_discard_selected();
+            return;
+        }
 
         if select_all {
             self.selection.selected_file_staged = active_staged;
@@ -353,8 +402,9 @@ impl CleverGitApp {
             }
             if let Some(first_fi) = indices.first() {
                 let first_path = self.snapshot.files[*first_fi].path.clone();
+                let first_eff = self.effective_staged_for_path(&first_path, active_staged);
                 self.selection.selected_file_anchor = Some((active_staged, first_path.clone()));
-                self.request_select_working_tree_file(ctx, &first_path, active_staged);
+                self.request_select_working_tree_file(ctx, &first_path, first_eff);
             }
             return;
         }
@@ -379,19 +429,27 @@ impl CleverGitApp {
         if space {
             if self.selection.selected_file_paths.len() > 1 {
                 let paths: Vec<String> = self.selection.selected_file_paths.iter().cloned().collect();
-                let act = if active_staged {
+                let unstage_batch = if is_split {
+                    active_staged
+                } else {
+                    paths
+                        .iter()
+                        .all(|p| self.effective_staged_for_path(p, false))
+                };
+                let act = if unstage_batch {
                     FileTableAction::UnstageSelected(paths)
                 } else {
                     FileTableAction::StageSelected(paths)
                 };
                 self.handle_file_table_action(ctx, active_staged, act);
             } else if let Some(path) = self.selection.selected_file_path.clone() {
-                let act = if active_staged {
+                let eff_staged = self.effective_staged_for_path(&path, active_staged);
+                let act = if eff_staged {
                     FileTableAction::Unstage(path)
                 } else {
                     FileTableAction::Stage(path)
                 };
-                self.handle_file_table_action(ctx, active_staged, act);
+                self.handle_file_table_action(ctx, eff_staged, act);
             }
         } else if enter && let Some(path) = self.selection.selected_file_path.clone() {
             let is_conflicted = self
@@ -402,7 +460,8 @@ impl CleverGitApp {
             if is_conflicted {
                 self.open_conflict_solver_window(ctx, Some(&path));
             } else {
-                self.request_select_working_tree_file(ctx, &path, active_staged);
+                let eff_staged = self.effective_staged_for_path(&path, active_staged);
+                self.request_select_working_tree_file(ctx, &path, eff_staged);
             }
         }
     }
@@ -604,9 +663,10 @@ impl CleverGitApp {
         } else {
             (false, Some(false))
         };
+        let split_mode = self.config.file_filter.split_staged_table;
         let sort = if is_staged_table { self.selection.staged_file_sort } else { self.selection.wt_file_sort };
         let action = render_three_col_file_table_multi(
-            ui, id_salt, &indices, &self.snapshot.files, is_staged_table, max_height,
+            ui, id_salt, &indices, &self.snapshot.files, is_staged_table, split_mode, max_height,
             &self.selection.selected_file_paths, sel_staged, focus_staged, sort, tr, &self.palette,
         );
         if let Some(act) = action {
@@ -633,6 +693,7 @@ impl CleverGitApp {
         ctrl_or_cmd: bool,
         shift: bool,
     ) {
+        let eff_staged = self.effective_staged_for_path(path, is_staged_table);
         self.selection.files_focus_staged = Some(is_staged_table);
         self.selection.commit_graph_focused = false;
         if shift
@@ -650,21 +711,24 @@ impl CleverGitApp {
                     .selected_file_paths
                     .insert(self.snapshot.files[fi].path.clone());
             }
-            self.request_select_working_tree_file(ctx, path, is_staged_table);
+            self.request_select_working_tree_file(ctx, path, eff_staged);
             return;
         }
 
         if ctrl_or_cmd {
-            if self.selection.selected_file_staged != is_staged_table {
+            if self.config.file_filter.split_staged_table
+                && self.selection.selected_file_staged != is_staged_table
+            {
                 self.selection.selected_file_paths.clear();
             }
             if !self.selection.selected_file_paths.remove(path) {
                 self.selection.selected_file_paths.insert(path.to_string());
                 self.selection.selected_file_anchor = Some((is_staged_table, path.to_string()));
-                self.request_select_working_tree_file(ctx, path, is_staged_table);
+                self.request_select_working_tree_file(ctx, path, eff_staged);
             } else if let Some(remaining) = self.selection.selected_file_paths.iter().next().cloned()
             {
-                self.request_select_working_tree_file(ctx, &remaining, is_staged_table);
+                let rem_eff = self.effective_staged_for_path(&remaining, is_staged_table);
+                self.request_select_working_tree_file(ctx, &remaining, rem_eff);
             } else {
                 self.selection.clear_selected_diff();
                 self.caches.bump_diff();
@@ -675,108 +739,6 @@ impl CleverGitApp {
         self.selection.selected_file_paths.clear();
         self.selection.selected_file_paths.insert(path.to_string());
         self.selection.selected_file_anchor = Some((is_staged_table, path.to_string()));
-        self.request_select_working_tree_file(ctx, path, is_staged_table);
-    }
-
-    fn handle_file_table_action(
-        &mut self,
-        ctx: &egui::Context,
-        is_staged_table: bool,
-        act: FileTableAction,
-    ) {
-        match act {
-            FileTableAction::Select(path) => {
-                self.selection.files_focus_staged = Some(is_staged_table);
-                self.selection.commit_graph_focused = false;
-                self.selection.selected_file_paths.clear();
-                self.selection.selected_file_paths.insert(path.clone());
-                self.selection.selected_file_anchor = Some((is_staged_table, path.clone()));
-                self.request_select_working_tree_file(ctx, &path, is_staged_table);
-            }
-            FileTableAction::SelectClick { .. } | FileTableAction::SortColumn(_) => {}
-            FileTableAction::Stage(path) => {
-                if let Some(repo) = self.config.active_repo_path.clone() {
-                    let tr = self.config.i18n();
-                    self.dispatch_local_git_action(
-                        ctx,
-                        LocalGitOp::StageFile { repo, path: path.clone() },
-                        &format!("{} '{path}'", tr.tb_stage),
-                        format!("{} '{path}'", tr.tb_stage),
-                        MutationPostHint::None,
-                    );
-                }
-            }
-            FileTableAction::StageSelected(paths) => {
-                if let Some(repo) = self.config.active_repo_path.clone() {
-                    let tr = self.config.i18n();
-                    let n = paths.len();
-                    self.dispatch_local_git_action(
-                        ctx,
-                        LocalGitOp::StageFiles { repo, paths },
-                        tr.files_stage_selected,
-                        format!("{} ({n})", tr.tb_stage),
-                        MutationPostHint::None,
-                    );
-                }
-            }
-            FileTableAction::Unstage(path) => {
-                if let Some(repo) = self.config.active_repo_path.clone() {
-                    let tr = self.config.i18n();
-                    self.dispatch_local_git_action(
-                        ctx,
-                        LocalGitOp::UnstageFile { repo, path: path.clone() },
-                        &format!("{} '{path}'", tr.tb_unstage),
-                        format!("{} '{path}'", tr.tb_unstage),
-                        MutationPostHint::None,
-                    );
-                }
-            }
-            FileTableAction::UnstageSelected(paths) => {
-                if let Some(repo) = self.config.active_repo_path.clone() {
-                    let tr = self.config.i18n();
-                    let n = paths.len();
-                    self.dispatch_local_git_action(
-                        ctx,
-                        LocalGitOp::UnstageFiles { repo, paths },
-                        tr.files_unstage_selected,
-                        format!("{} ({n})", tr.tb_unstage),
-                        MutationPostHint::None,
-                    );
-                }
-            }
-            FileTableAction::OpenConflictSolver(path) => {
-                self.open_conflict_solver_window(ctx, Some(&path));
-            }
-            FileTableAction::OpenIndexEditor(path) => {
-                self.request_load_into_index_editor(ctx, &path);
-                self.modals.show_index_editor_modal = true;
-            }
-            FileTableAction::Discard { path, untracked } => {
-                if let Some(repo) = self.config.active_repo_path.clone() {
-                    self.request_confirmation(PendingConfirmAction::DiscardFile {
-                        repo,
-                        path,
-                        untracked,
-                    });
-                }
-            }
-            FileTableAction::DiscardSelected(items) => {
-                if let Some(repo) = self.config.active_repo_path.clone() {
-                    self.request_confirmation(PendingConfirmAction::DiscardFiles { repo, items });
-                }
-            }
-            FileTableAction::OpenBlame(path) => {
-                self.selection.deepgit_file_path = path;
-                self.request_refresh_deepgit(ctx);
-                self.config.active_perspective = WindowPerspective::DeepGit;
-                self.mark_config_dirty(ctx);
-            }
-            FileTableAction::OpenCompare { path, staged } => {
-                self.open_file_compare_modal(
-                    ctx,
-                    crate::modals::file_compare::FileCompareSource::WorkingTree { path, staged },
-                );
-            }
-        }
+        self.request_select_working_tree_file(ctx, path, eff_staged);
     }
 }

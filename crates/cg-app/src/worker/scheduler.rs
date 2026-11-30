@@ -34,10 +34,12 @@ pub(crate) enum JobSlot {
     IndexEditor,
     Reflog,
     InteractiveRebasePrep,
+    RepoDiscover,
+    CommitFileDiff,
 }
 
 impl JobSlot {
-    pub(crate) const COUNT: usize = 13;
+    pub(crate) const COUNT: usize = 15;
 
     pub(crate) fn index(self) -> usize {
         match self {
@@ -54,6 +56,8 @@ impl JobSlot {
             Self::IndexEditor => 10,
             Self::Reflog => 11,
             Self::InteractiveRebasePrep => 12,
+            Self::RepoDiscover => 13,
+            Self::CommitFileDiff => 14,
         }
     }
 
@@ -69,6 +73,7 @@ impl JobSlot {
                 | Self::IndexEditor
                 | Self::Reflog
                 | Self::InteractiveRebasePrep
+                | Self::CommitFileDiff
         )
     }
 
@@ -83,6 +88,8 @@ impl JobSlot {
                 | Self::IndexEditor
                 | Self::Reflog
                 | Self::InteractiveRebasePrep
+                | Self::RepoDiscover
+                | Self::CommitFileDiff
         )
     }
 }
@@ -151,9 +158,13 @@ pub(crate) enum DialogTarget {
     CloneDestFolder,
     CloneSshKeyFile,
     WorktreeFolder,
+    SparseCheckoutFolder,
+    SavePatchFile,
+    LoadPatchFile,
 }
 
 pub(crate) enum JobOutput {
+    #[cfg_attr(not(feature = "demo"), allow(dead_code))]
     StartupReposDiscovered {
         repos: Vec<PathBuf>,
         error: Option<String>,
@@ -176,6 +187,9 @@ pub(crate) enum JobOutput {
         command_records: Vec<GitCommandRecord>,
         post_hint: MutationPostHint,
         opened_repo: Option<PathBuf>,
+        undo_record: Option<Box<cg_git::GitUndoRecord>>,
+        is_undo_restore: bool,
+        clear_undo_stack: bool,
     },
     WorkingDiffLoaded {
         path: String,
@@ -221,9 +235,12 @@ pub(crate) enum JobOutput {
         command_records: Vec<GitCommandRecord>,
     },
     RemoteGitCompleted {
+        repo: PathBuf,
+        mutates_history: bool,
         toast: String,
         is_error: bool,
         command_records: Vec<GitCommandRecord>,
+        refreshed_account: Option<HostingAccount>,
     },
     AiCommitMessage {
         result: Result<String, String>,
@@ -237,6 +254,7 @@ pub(crate) enum JobOutput {
     },
     AiDiffExplained {
         file_path: String,
+        for_hosting_pr: bool,
         result: Result<String, String>,
         provider_label: String,
         model: String,
@@ -261,8 +279,10 @@ pub(crate) enum JobOutput {
         verified: bool,
         username: String,
         status_message: String,
+        refreshed_account: Option<HostingAccount>,
     },
     HostingOAuthCompleted {
+        target_account_idx: Option<usize>,
         kind: HostingProviderKind,
         host_url: String,
         token: String,
@@ -294,6 +314,18 @@ pub(crate) enum JobOutput {
         is_error: bool,
         trigger_resync: bool,
         trigger_reload_details: bool,
+        refreshed_account: Option<HostingAccount>,
+    },
+    HostingPrReviewSubmitted {
+        pr_number: u64,
+        ok: bool,
+        toast: String,
+        refreshed_account: Option<HostingAccount>,
+    },
+    HostingPrCommentReplied {
+        pr_number: u64,
+        reply: Result<ReviewComment, String>,
+        toast: String,
         refreshed_account: Option<HostingAccount>,
     },
     HostingCliTokenDetected {
@@ -344,6 +376,38 @@ pub(crate) enum JobOutput {
     },
 }
 
+impl JobOutput {
+    pub(crate) fn take_salvaged_oauth_account(&mut self) -> Option<HostingAccount> {
+        match self {
+            Self::RemoteGitCompleted {
+                refreshed_account, ..
+            }
+            | Self::HostingAccountVerified {
+                refreshed_account, ..
+            }
+            | Self::HostingPullRequestsSynced {
+                refreshed_account, ..
+            }
+            | Self::HostingPrDetailsLoaded {
+                refreshed_account, ..
+            }
+            | Self::HostingPrActionCompleted {
+                refreshed_account, ..
+            }
+            | Self::HostingPrReviewSubmitted {
+                refreshed_account, ..
+            }
+            | Self::HostingPrCommentReplied {
+                refreshed_account, ..
+            }
+            | Self::CloneProviderReposLoaded {
+                refreshed_account, ..
+            } => refreshed_account.take(),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) struct JobEnvelope {
     pub(crate) job_id: u64,
     pub(crate) slot: JobSlot,
@@ -358,12 +422,15 @@ pub(crate) struct JobEnvelope {
 pub(crate) struct JobScheduler {
     pub(crate) next_job_id: AtomicU64,
     pub(crate) repo_generation: u64,
+    pub(crate) last_mutation_completed_id: u64,
     pub(crate) log_max_commits: usize,
     pub(crate) lang: cg_core::AppLanguage,
     pub(crate) slots: [Option<ActiveSlotState>; JobSlot::COUNT],
     pub(crate) active_slot_is_repo_scoped: [bool; JobSlot::COUNT],
     pub(crate) ai_commit_expected_gen: Option<u64>,
+    pub(crate) ai_commit_expected_draft: Option<String>,
     pub(crate) ai_conflict_expected_target: Option<(u64, String)>,
+    salvaged_accounts: Vec<HostingAccount>,
     pub(crate) tx: mpsc::Sender<JobEnvelope>,
     rx: mpsc::Receiver<JobEnvelope>,
     pub(crate) mutation_tx: Option<mpsc::Sender<LocalMutationTask>>,
@@ -389,12 +456,15 @@ impl JobScheduler {
         Self {
             next_job_id: AtomicU64::new(1),
             repo_generation: 1,
+            last_mutation_completed_id: 0,
             log_max_commits: 300,
             lang: cg_core::AppLanguage::English,
             slots: std::array::from_fn(|_| None),
             active_slot_is_repo_scoped: [false; JobSlot::COUNT],
             ai_commit_expected_gen: None,
+            ai_commit_expected_draft: None,
             ai_conflict_expected_target: None,
+            salvaged_accounts: Vec::new(),
             tx,
             rx,
             mutation_tx: Some(mut_tx),
@@ -402,6 +472,10 @@ impl JobScheduler {
             fs_suppress_handle,
             timeouts,
         }
+    }
+
+    pub(crate) fn take_salvaged_accounts(&mut self) -> Vec<HostingAccount> {
+        std::mem::take(&mut self.salvaged_accounts)
     }
 
     #[cfg(test)]
@@ -426,10 +500,12 @@ impl JobScheduler {
     pub(crate) fn advance_repo_generation(&mut self) -> u64 {
         self.repo_generation = self.repo_generation.wrapping_add(1);
         self.log_max_commits = 300;
+        self.ai_commit_expected_draft = None;
         for slot in [
             JobSlot::RepoRefresh,
             JobSlot::FileDiff,
             JobSlot::CommitDetails,
+            JobSlot::CommitFileDiff,
             JobSlot::ConflictDoc,
             JobSlot::DeepGit,
             JobSlot::RemoteOp,
@@ -554,56 +630,6 @@ impl JobScheduler {
         Some(job_id)
     }
 
-    #[cfg(test)]
-    pub(crate) fn dispatch_test_job<F>(
-        &mut self,
-        ctx: &egui::Context,
-        slot: JobSlot,
-        scope_repo: bool,
-        label: impl Into<String>,
-        timeout: Duration,
-        work: F,
-    ) -> u64
-    where
-        F: FnOnce(CancellationToken) -> Option<String> + Send + 'static,
-    {
-        let scope = if scope_repo {
-            JobScope::RepoScoped(self.repo_generation)
-        } else {
-            JobScope::Global
-        };
-        let (job_id, cancel) = self.alloc_slot(slot, label, timeout);
-        self.active_slot_is_repo_scoped[slot.index()] = scope_repo;
-        let tx = self.tx.clone();
-        let ctx = ctx.clone();
-        let cancel_worker = cancel.clone();
-        std::thread::spawn(move || {
-            if let Some(value) = work(cancel_worker) {
-                let _ = tx.send(JobEnvelope {
-                    job_id,
-                    slot,
-                    scope,
-                    cancel,
-                    output: JobOutput::TestCustomMarker { value },
-                });
-                ctx.request_repaint();
-            }
-        });
-        job_id
-    }
-
-    #[cfg(test)]
-    pub(crate) fn push_test_output(&mut self, slot: JobSlot, output: JobOutput) {
-        let (job_id, cancel) = self.alloc_slot(slot, "test", Duration::from_secs(5));
-        let _ = self.tx.send(JobEnvelope {
-            job_id,
-            slot,
-            scope: JobScope::Global,
-            cancel,
-            output,
-        });
-    }
-
     /// Drain completed results, enforce timeouts, and discard stale/cancelled outputs.
     pub(crate) fn poll(&mut self, ctx: &egui::Context) -> Vec<JobOutput> {
         let mut ready = Vec::new();
@@ -623,7 +649,7 @@ impl JobScheduler {
             }
         }
 
-        while let Ok(env) = self.rx.try_recv() {
+        while let Ok(mut env) = self.rx.try_recv() {
             let s_idx = env.slot.index();
             let matches_active = self.slots[s_idx]
                 .as_ref()
@@ -633,17 +659,25 @@ impl JobScheduler {
                 self.active_slot_is_repo_scoped[s_idx] = false;
             }
 
-            if let JobScope::RepoScoped(gen_id) = env.scope
-                && gen_id != self.repo_generation
-            {
-                continue;
-            }
-            if env.cancel.is_cancelled() {
-                continue;
-            }
-            if env.slot.is_replaceable()
+            let stale_gen = matches!(
+                env.scope,
+                JobScope::RepoScoped(gen_id) if gen_id != self.repo_generation
+            );
+            let stale_replaceable = env.slot.is_replaceable()
                 && !matches_active
-                && !matches!(env.output, JobOutput::MutationCompleted { .. })
+                && !matches!(env.output, JobOutput::MutationCompleted { .. });
+            if stale_gen || env.cancel.is_cancelled() || stale_replaceable {
+                if let Some(acct) = env.output.take_salvaged_oauth_account() {
+                    self.salvaged_accounts.push(acct);
+                }
+                continue;
+            }
+
+            if matches!(env.output, JobOutput::MutationCompleted { .. }) {
+                self.last_mutation_completed_id =
+                    self.last_mutation_completed_id.max(env.job_id);
+            } else if matches!(env.output, JobOutput::SnapshotLoaded { .. })
+                && env.job_id < self.last_mutation_completed_id
             {
                 continue;
             }
@@ -687,6 +721,8 @@ fn slot_from_index(idx: usize) -> JobSlot {
         9 => JobSlot::FsDialog,
         10 => JobSlot::IndexEditor,
         11 => JobSlot::Reflog,
-        _ => JobSlot::InteractiveRebasePrep,
+        12 => JobSlot::InteractiveRebasePrep,
+        13 => JobSlot::RepoDiscover,
+        _ => JobSlot::CommitFileDiff,
     }
 }

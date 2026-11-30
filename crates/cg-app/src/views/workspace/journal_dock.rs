@@ -124,13 +124,11 @@ impl CleverGitApp {
     }
 
     fn render_journal_commit_rows(&mut self, ui: &mut egui::Ui, scroll_h: f32) -> Option<(String, bool)> {
-        let commits_vec = self
+        let total_commits = self
             .parity
             .journal_aux_commits
             .as_ref()
-            .unwrap_or(&self.snapshot.commits)
-            .clone();
-        let total_commits = commits_vec.len();
+            .map_or(self.snapshot.commits.len(), Vec::len);
         let row_h = 22.0;
         let mut select_commit: Option<(String, bool)> = None;
 
@@ -140,7 +138,16 @@ impl CleverGitApp {
             .auto_shrink([false, false])
             .show_rows(ui, row_h, total_commits, |ui, row_range| {
                 for idx in row_range {
-                    let commit = commits_vec[idx].clone();
+                    let Some(commit) = self
+                        .parity
+                        .journal_aux_commits
+                        .as_deref()
+                        .unwrap_or(&self.snapshot.commits)
+                        .get(idx)
+                        .cloned()
+                    else {
+                        continue;
+                    };
                     let resp = self.paint_journal_commit_row(ui, &commit, idx, total_commits, row_h);
                     if resp.clicked() {
                         select_commit = Some((commit.oid.clone(), false));
@@ -193,30 +200,56 @@ impl CleverGitApp {
 
         let mut cursor_x = rect.left() + 28.0;
         if commit.is_head {
-            let origin_rect = Rect::from_min_size(Pos2::new(cursor_x, cy - 8.0), Vec2::new(42.0, 16.0));
-            ui.painter().rect_filled(origin_rect, CornerRadius::same(2), to_color32(self.palette.bg_secondary));
-            ui.painter().text(
-                origin_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "origin",
-                FontId::new(10.5, FontFamily::Proportional),
-                to_color32(self.palette.text_muted),
-            );
-            cursor_x += 46.0;
+            let remote_name_opt = commit
+                .refs
+                .iter()
+                .find(|r| {
+                    r.kind == cg_git::RefBadgeKind::RemoteBranch
+                        && (self.snapshot.head_branch.is_empty()
+                            || r.name
+                                .split_once('/')
+                                .is_some_and(|(_, br)| br == self.snapshot.head_branch))
+                })
+                .and_then(|r| r.name.split_once('/').map(|(rem, _)| rem));
+            if let Some(rem_name) = remote_name_opt {
+                let rem_font = FontId::new(10.5, FontFamily::Proportional);
+                let rem_w = (measure_text_width(ui, rem_font.clone(), rem_name) + 12.0).clamp(36.0, 110.0);
+                let origin_rect =
+                    Rect::from_min_size(Pos2::new(cursor_x, cy - 8.0), Vec2::new(rem_w, 16.0));
+                ui.painter().rect_filled(
+                    origin_rect,
+                    CornerRadius::same(2),
+                    to_color32(self.palette.bg_secondary),
+                );
+                ui.painter().text(
+                    origin_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    rem_name,
+                    rem_font,
+                    to_color32(self.palette.text_muted),
+                );
+                cursor_x += rem_w + 4.0;
+            }
 
             let br_text = &self.snapshot.head_branch;
-            let br_font = FontId::new(11.0, FontFamily::Proportional);
-            let br_w = (measure_text_width(ui, br_font.clone(), br_text) + 14.0).clamp(48.0, 180.0);
-            let br_rect = Rect::from_min_size(Pos2::new(cursor_x, cy - 8.0), Vec2::new(br_w, 16.0));
-            ui.painter().rect_filled(br_rect, CornerRadius::same(3), to_color32(self.palette.badge_mint_bg));
-            ui.painter().text(
-                br_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                br_text,
-                br_font,
-                to_color32(self.palette.text_primary),
-            );
-            cursor_x += br_w + 8.0;
+            if !br_text.is_empty() {
+                let br_font = FontId::new(11.0, FontFamily::Proportional);
+                let br_w = (measure_text_width(ui, br_font.clone(), br_text) + 14.0).clamp(48.0, 180.0);
+                let br_rect = Rect::from_min_size(Pos2::new(cursor_x, cy - 8.0), Vec2::new(br_w, 16.0));
+                ui.painter().rect_filled(
+                    br_rect,
+                    CornerRadius::same(3),
+                    to_color32(self.palette.badge_mint_bg),
+                );
+                ui.painter().text(
+                    br_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    br_text,
+                    br_font,
+                    to_color32(self.palette.text_primary),
+                );
+                cursor_x += br_w + 8.0;
+            }
         }
 
         let date_str = commit.formatted_timestamp();

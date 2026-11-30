@@ -32,3 +32,46 @@ pub(crate) fn apply_theme(ctx: &egui::Context, palette: &ThemePalette) {
     visuals.window_corner_radius = CornerRadius::same(4);
     ctx.set_visuals(visuals);
 }
+
+pub(crate) fn apply_ui_zoom(ctx: &egui::Context, zoom: f32) {
+    let safe_zoom = if zoom.is_finite() {
+        zoom.clamp(cg_core::MIN_UI_ZOOM, cg_core::MAX_UI_ZOOM)
+    } else {
+        cg_core::DEFAULT_UI_ZOOM
+    };
+    let cur_zoom = ctx.zoom_factor();
+    if (!cur_zoom.is_finite() || (cur_zoom - safe_zoom).abs() > 0.001)
+        && ctx.pixels_per_point().is_finite()
+    {
+        ctx.set_zoom_factor(safe_zoom);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_ui_zoom_guards_nan_and_clamps_bounds() {
+        let ctx = egui::Context::default();
+        apply_ui_zoom(&ctx, 1.25);
+        let _ = ctx.run(Default::default(), |_| {});
+        assert!((ctx.zoom_factor() - 1.25).abs() < 0.001);
+
+        apply_ui_zoom(&ctx, f32::NAN);
+        let _ = ctx.run(Default::default(), |_| {});
+        assert!((ctx.zoom_factor() - cg_core::DEFAULT_UI_ZOOM).abs() < 0.001);
+
+        apply_ui_zoom(&ctx, f32::INFINITY);
+        let _ = ctx.run(Default::default(), |_| {});
+        assert!((ctx.zoom_factor() - cg_core::DEFAULT_UI_ZOOM).abs() < 0.001);
+
+        apply_ui_zoom(&ctx, 0.2);
+        let _ = ctx.run(Default::default(), |_| {});
+        assert!((ctx.zoom_factor() - cg_core::MIN_UI_ZOOM).abs() < 0.001);
+
+        apply_ui_zoom(&ctx, 5.0);
+        let _ = ctx.run(Default::default(), |_| {});
+        assert!((ctx.zoom_factor() - cg_core::MAX_UI_ZOOM).abs() < 0.001);
+    }
+}

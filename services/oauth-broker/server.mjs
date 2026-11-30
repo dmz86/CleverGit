@@ -1,8 +1,38 @@
 import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const PORT = Number(process.env.PORT || 8080);
 const MAX_BODY_BYTES = 8192;
-const ALLOWED_PROVIDERS = new Set(["bitbucket", "github", "gitlab", "codeberg", "gitea"]);
+export const MAX_UPSTREAM_RESPONSE_BYTES = 65536;
+
+const CANONICAL_CLOUD_PROVIDERS = Object.freeze({
+  gitlab: Object.freeze({
+    origin: "https://gitlab.com",
+    tokenUrl: "https://gitlab.com/oauth/token",
+  }),
+  github: Object.freeze({
+    origin: "https://github.com",
+    tokenUrl: "https://github.com/login/oauth/access_token",
+  }),
+  bitbucket: Object.freeze({
+    origin: "https://bitbucket.org",
+    tokenUrl: "https://bitbucket.org/site/oauth2/access_token",
+  }),
+  codeberg: Object.freeze({
+    origin: "https://codeberg.org",
+    tokenUrl: "https://codeberg.org/login/oauth/access_token",
+  }),
+  gitea: Object.freeze({
+    origin: "https://gitea.com",
+    tokenUrl: "https://gitea.com/login/oauth/access_token",
+  }),
+});
+
+const ALLOWED_PROVIDERS = new Set(Object.keys(CANONICAL_CLOUD_PROVIDERS));
+
+const NON_CANONICAL_HOST_ERROR =
+  "Non-canonical host_url rejected: self-hosted instances must configure per-instance OAuth credentials directly in CleverGit rather than using the managed cloud broker.";
 
 function loadSecrets() {
   const raw = process.env.CLEVERGIT_OAUTH_SECRETS_JSON || "";
@@ -64,57 +94,88 @@ function isValidLoopbackRedirect(uri) {
   }
 }
 
-function isPrivateOrBlockedHost(hostname) {
-  const h = hostname.toLowerCase();
-  if (
-    h === "localhost" ||
-    h === "::1" ||
-    h.endsWith(".local") ||
-    h.endsWith(".internal") ||
-    h === "metadata.google.internal"
-  ) {
-    return true;
+export function resolveTokenUrl(provider, hostUrl) {
+  const canonical = Object.hasOwn(CANONICAL_CLOUD_PROVIDERS, provider)
+    ? CANONICAL_CLOUD_PROVIDERS[provider]
+    : null;
+  if (!canonical) {
+    throw new Error("Unsupported provider");
   }
-  const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(h);
-  if (m) {
-    const [a, b] = [Number(m[1]), Number(m[2])];
-    if (
-      a === 10 ||
-      a === 127 ||
-      a === 0 ||
-      (a === 169 && b === 254) ||
-      (a === 192 && b === 168) ||
-      (a === 172 && b >= 16 && b <= 31)
-    ) {
-      return true;
+
+  if (hostUrl !== undefined && hostUrl !== null) {
+    if (typeof hostUrl !== "string") {
+      throw new Error(NON_CANONICAL_HOST_ERROR);
+    }
+    const trimmed = hostUrl.trim();
+    if (trimmed !== "") {
+      let parsed;
+      try {
+        parsed = new URL(trimmed);
+      } catch {
+        throw new Error(NON_CANONICAL_HOST_ERROR);
+      }
+      const hasCleanRootPath = parsed.pathname === "/" || parsed.pathname === "";
+      if (
+        parsed.origin !== canonical.origin ||
+        !hasCleanRootPath ||
+        parsed.username !== "" ||
+        parsed.password !== "" ||
+        parsed.search !== "" ||
+        parsed.hash !== ""
+      ) {
+        throw new Error(NON_CANONICAL_HOST_ERROR);
+      }
     }
   }
-  return false;
+
+  return canonical.tokenUrl;
 }
 
-function resolveTokenUrl(provider, hostUrl) {
-  if (provider === "bitbucket") return "https://bitbucket.org/site/oauth2/access_token";
-  if (provider === "github") return "https://github.com/login/oauth/access_token";
-  if (provider === "codeberg") return "https://codeberg.org/login/oauth/access_token";
+class ResponseTooLargeError extends Error {
+  constructor() {
+    super(`Upstream response exceeded ${MAX_UPSTREAM_RESPONSE_BYTES} bytes`);
+    this.name = "ResponseTooLargeError";
+  }
+}
 
-  const fallback = provider === "gitlab" ? "https://gitlab.com" : "https://gitea.com";
-  const baseRaw = typeof hostUrl === "string" && hostUrl.trim() ? hostUrl.trim() : fallback;
-  let parsed;
+async function readBoundedResponseText(resp, maxBytes) {
+  const contentLengthHeader = resp.headers?.get("content-length");
+  if (contentLengthHeader !== null && contentLengthHeader !== undefined) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      if (resp.body) {
+        await resp.body.cancel().catch(() => {});
+      }
+      throw new ResponseTooLargeError();
+    }
+  }
+
+  if (!resp.body) {
+    return "";
+  }
+
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let totalBytes = 0;
   try {
-    parsed = new URL(baseRaw);
-  } catch {
-    throw new Error("Invalid host_url");
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const buf = Buffer.isBuffer(value) ? value : Buffer.from(value);
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new ResponseTooLargeError();
+      }
+      chunks.push(buf);
+    }
+  } finally {
+    reader.releaseLock();
   }
-  if (parsed.protocol !== "https:" || isPrivateOrBlockedHost(parsed.hostname)) {
-    throw new Error("Disallowed host_url");
-  }
-  const origin = parsed.origin;
-  return provider === "gitlab"
-    ? `${origin}/oauth/token`
-    : `${origin}/login/oauth/access_token`;
+  return Buffer.concat(chunks, totalBytes).toString("utf8");
 }
 
-async function postForm(url, params, basicAuth) {
+export async function postForm(url, params, basicAuth, fetchImpl = fetch) {
   const headers = {
     Accept: "application/json",
     "Content-Type": "application/x-www-form-urlencoded",
@@ -125,13 +186,32 @@ async function postForm(url, params, basicAuth) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10_000);
   try {
-    const resp = await fetch(url, {
-      method: "POST",
-      headers,
-      body: new URLSearchParams(params).toString(),
-      signal: controller.signal,
-    });
-    const text = await resp.text();
+    let resp;
+    try {
+      resp = await fetchImpl(url, {
+        method: "POST",
+        headers,
+        body: new URLSearchParams(params).toString(),
+        redirect: "error",
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        return { status: 504, json: { error: "upstream_timeout" } };
+      }
+      return { status: 502, json: { error: "upstream_fetch_failed" } };
+    }
+
+    let text;
+    try {
+      text = await readBoundedResponseText(resp, MAX_UPSTREAM_RESPONSE_BYTES);
+    } catch (err) {
+      if (err instanceof ResponseTooLargeError) {
+        return { status: 502, json: { error: "upstream_response_too_large" } };
+      }
+      return { status: 502, json: { error: "upstream_read_failed" } };
+    }
+
     let json;
     try {
       json = JSON.parse(text);
@@ -144,8 +224,8 @@ async function postForm(url, params, basicAuth) {
   }
 }
 
-async function handleExchange(body) {
-  const { provider, code, redirect_uri, code_verifier, host_url } = body;
+export async function handleExchange(body, secrets = SECRETS, fetchImpl = fetch) {
+  const { provider, code, redirect_uri, code_verifier, host_url } = body || {};
   if (!ALLOWED_PROVIDERS.has(provider)) {
     return { status: 400, json: { error: "unsupported_provider" } };
   }
@@ -155,23 +235,49 @@ async function handleExchange(body) {
   if (!isValidLoopbackRedirect(redirect_uri)) {
     return { status: 400, json: { error: "invalid_redirect_uri" } };
   }
-  const creds = SECRETS[provider];
+
+  let tokenUrl;
+  try {
+    tokenUrl = resolveTokenUrl(provider, host_url);
+  } catch (err) {
+    return { status: 400, json: { error: err instanceof Error ? err.message : NON_CANONICAL_HOST_ERROR } };
+  }
+
+  const creds = Object.hasOwn(secrets, provider) ? secrets[provider] : null;
   if (!creds || !creds.client_id || !creds.client_secret) {
     return { status: 503, json: { error: "provider_not_configured" } };
   }
 
-  const tokenUrl = resolveTokenUrl(provider, host_url);
   if (provider === "bitbucket") {
     const basic = Buffer.from(`${creds.client_id}:${creds.client_secret}`).toString("base64");
-    return postForm(tokenUrl, { grant_type: "authorization_code", code, redirect_uri }, basic);
+    const primary = await postForm(
+      tokenUrl,
+      { grant_type: "authorization_code", code },
+      basic,
+      fetchImpl
+    );
+    if (primary.status >= 200 && primary.status < 300) {
+      return primary;
+    }
+    return postForm(
+      tokenUrl,
+      { grant_type: "authorization_code", code, redirect_uri },
+      basic,
+      fetchImpl
+    );
   }
   if (provider === "github") {
-    return postForm(tokenUrl, {
-      client_id: creds.client_id,
-      client_secret: creds.client_secret,
-      code,
-      redirect_uri,
-    });
+    return postForm(
+      tokenUrl,
+      {
+        client_id: creds.client_id,
+        client_secret: creds.client_secret,
+        code,
+        redirect_uri,
+      },
+      undefined,
+      fetchImpl
+    );
   }
   const params = {
     client_id: creds.client_id,
@@ -183,60 +289,84 @@ async function handleExchange(body) {
   if (typeof code_verifier === "string" && code_verifier.trim()) {
     params.code_verifier = code_verifier.trim();
   }
-  return postForm(tokenUrl, params);
+  return postForm(tokenUrl, params, undefined, fetchImpl);
 }
 
-async function handleRefresh(body) {
-  const { provider, refresh_token, host_url } = body;
+export async function handleRefresh(body, secrets = SECRETS, fetchImpl = fetch) {
+  const { provider, refresh_token, host_url } = body || {};
   if (!ALLOWED_PROVIDERS.has(provider)) {
     return { status: 400, json: { error: "unsupported_provider" } };
   }
   if (typeof refresh_token !== "string" || !refresh_token.trim()) {
     return { status: 400, json: { error: "missing_refresh_token" } };
   }
-  const creds = SECRETS[provider];
+
+  let tokenUrl;
+  try {
+    tokenUrl = resolveTokenUrl(provider, host_url);
+  } catch (err) {
+    return { status: 400, json: { error: err instanceof Error ? err.message : NON_CANONICAL_HOST_ERROR } };
+  }
+
+  const creds = Object.hasOwn(secrets, provider) ? secrets[provider] : null;
   if (!creds || !creds.client_id || !creds.client_secret) {
     return { status: 503, json: { error: "provider_not_configured" } };
   }
 
-  const tokenUrl = resolveTokenUrl(provider, host_url);
   if (provider === "bitbucket") {
     const basic = Buffer.from(`${creds.client_id}:${creds.client_secret}`).toString("base64");
-    return postForm(tokenUrl, { grant_type: "refresh_token", refresh_token }, basic);
+    return postForm(tokenUrl, { grant_type: "refresh_token", refresh_token }, basic, fetchImpl);
   }
-  return postForm(tokenUrl, {
-    client_id: creds.client_id,
-    client_secret: creds.client_secret,
-    grant_type: "refresh_token",
-    refresh_token,
+  return postForm(
+    tokenUrl,
+    {
+      client_id: creds.client_id,
+      client_secret: creds.client_secret,
+      grant_type: "refresh_token",
+      refresh_token,
+    },
+    undefined,
+    fetchImpl
+  );
+}
+
+export function createBrokerServer(secrets = SECRETS, fetchImpl = fetch) {
+  return http.createServer(async (req, res) => {
+    const reqPath = (req.url || "/").split("?")[0];
+    if (req.method === "GET" && reqPath === "/health") {
+      return jsonResponse(res, 200, {
+        status: "ok",
+        providers: Object.keys(secrets).filter((k) => ALLOWED_PROVIDERS.has(k)),
+      });
+    }
+    if (req.method !== "POST" || (reqPath !== "/oauth/exchange" && reqPath !== "/oauth/refresh")) {
+      return jsonResponse(res, 404, { error: "not_found" });
+    }
+    try {
+      const body = await readJsonBody(req);
+      const out =
+        reqPath === "/oauth/exchange"
+          ? await handleExchange(body, secrets, fetchImpl)
+          : await handleRefresh(body, secrets, fetchImpl);
+      console.log(`${req.method} ${reqPath} provider=${body.provider || "-"} status=${out.status}`);
+      return jsonResponse(res, out.status, out.json);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "bad_request";
+      console.error(`${req.method} ${reqPath} error=${msg}`);
+      return jsonResponse(res, 400, { error: msg });
+    }
   });
 }
 
-const server = http.createServer(async (req, res) => {
-  const path = (req.url || "/").split("?")[0];
-  if (req.method === "GET" && path === "/health") {
-    return jsonResponse(res, 200, {
-      status: "ok",
-      providers: Object.keys(SECRETS).filter((k) => ALLOWED_PROVIDERS.has(k)),
-    });
-  }
-  if (req.method !== "POST" || (path !== "/oauth/exchange" && path !== "/oauth/refresh")) {
-    return jsonResponse(res, 404, { error: "not_found" });
-  }
-  try {
-    const body = await readJsonBody(req);
-    const out = path === "/oauth/exchange" ? await handleExchange(body) : await handleRefresh(body);
-    console.log(`${req.method} ${path} provider=${body.provider || "-"} status=${out.status}`);
-    return jsonResponse(res, out.status, out.json);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : "bad_request";
-    console.error(`${req.method} ${path} error=${msg}`);
-    return jsonResponse(res, 400, { error: msg });
-  }
-});
+const isMainModule =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
-server.listen(PORT, "0.0.0.0", () => {
-  console.log(
-    `CleverGit OAuth Broker listening on :${PORT} (providers: ${Object.keys(SECRETS).join(",") || "none"})`
-  );
-});
+if (isMainModule) {
+  const server = createBrokerServer();
+  server.listen(PORT, "0.0.0.0", () => {
+    console.log(
+      `CleverGit OAuth Broker listening on :${PORT} (providers: ${Object.keys(SECRETS).join(",") || "none"})`
+    );
+  });
+}

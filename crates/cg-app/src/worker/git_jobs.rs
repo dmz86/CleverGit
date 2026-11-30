@@ -31,9 +31,20 @@ pub(crate) fn spawn_mutation_actor(
             let mut engine = GitEngine::new();
             while let Ok(task) = mut_rx.recv() {
                 let tr = cg_core::I18n::for_lang(task.lang);
+                let is_undo_restore = matches!(task.op, LocalGitOp::RestoreUndo { .. });
+                let pre_undo =
+                    crate::worker::undo_capture::capture_pre_op_undo_context(&mut engine, &task.op);
                 FsWatcher::suppress_handle_for(&fs_suppress_handle, Duration::from_millis(350));
                 let (repo_path, op_res, opened_repo) = execute_local_git_op(&mut engine, &task.op, tr);
                 FsWatcher::suppress_handle_for(&fs_suppress_handle, Duration::from_millis(350));
+                let undo_record = crate::worker::undo_capture::finalize_undo_record(
+                    &mut engine,
+                    pre_undo,
+                    op_res.is_ok(),
+                );
+                let clear_undo_stack = !is_undo_restore
+                    && undo_record.is_none()
+                    && task.op.invalidates_undo_history();
 
                 let snapshot_result = if op_res.is_ok() && repo_path.is_dir() {
                     let limit = task.max_commits.max(1);
@@ -64,6 +75,9 @@ pub(crate) fn spawn_mutation_actor(
                         command_records: records,
                         post_hint: task.post_hint,
                         opened_repo,
+                        undo_record: undo_record.map(Box::new),
+                        is_undo_restore,
+                        clear_undo_stack,
                     },
                 });
                 task.ctx.request_repaint();
@@ -73,6 +87,7 @@ pub(crate) fn spawn_mutation_actor(
 }
 
 impl JobScheduler {
+    #[cfg_attr(not(feature = "demo"), allow(dead_code))]
     pub(crate) fn dispatch_startup_discover(
         &mut self,
         ctx: &egui::Context,
@@ -81,7 +96,7 @@ impl JobScheduler {
     ) -> u64 {
         let tr = cg_core::I18n::for_lang(self.lang);
         let (job_id, cancel) = self.alloc_slot(
-            JobSlot::RepoRefresh,
+            JobSlot::RepoDiscover,
             tr.job_discovering_repos,
             self.timeouts.local_git,
         );
@@ -122,7 +137,7 @@ impl JobScheduler {
             }
             let _ = tx.send(JobEnvelope {
                 job_id,
-                slot: JobSlot::RepoRefresh,
+                slot: JobSlot::RepoDiscover,
                 scope: JobScope::Global,
                 cancel,
                 output: JobOutput::StartupReposDiscovered {
@@ -138,7 +153,7 @@ impl JobScheduler {
     pub(crate) fn dispatch_scan_folder(&mut self, ctx: &egui::Context, parent: PathBuf) -> u64 {
         let tr = cg_core::I18n::for_lang(self.lang);
         let (job_id, cancel) = self.alloc_slot(
-            JobSlot::RepoRefresh,
+            JobSlot::RepoDiscover,
             tr.job_scanning_folder,
             self.timeouts.local_git,
         );
@@ -148,7 +163,7 @@ impl JobScheduler {
             let found = GitEngine::discover_repositories(&parent, 3);
             let _ = tx.send(JobEnvelope {
                 job_id,
-                slot: JobSlot::RepoRefresh,
+                slot: JobSlot::RepoDiscover,
                 scope: JobScope::Global,
                 cancel,
                 output: JobOutput::ScanReposDiscovered {
@@ -230,6 +245,9 @@ impl JobScheduler {
             JobScope::RepoScoped(self.repo_generation)
         };
         let label = action_label.into();
+        if let Some(prev) = self.slots[JobSlot::RepoRefresh.index()].take() {
+            prev.cancel.cancel();
+        }
         let job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
         self.slots[JobSlot::RepoRefresh.index()] = Some(ActiveSlotState {
             job_id,
@@ -450,7 +468,7 @@ impl JobScheduler {
         let gen_id = self.repo_generation;
         let tr = cg_core::I18n::for_lang(self.lang);
         let (job_id, cancel) = self.alloc_slot(
-            JobSlot::CommitDetails,
+            JobSlot::CommitFileDiff,
             format!("{}: {path}", tr.job_loading_commit_diff),
             self.timeouts.local_git,
         );
@@ -472,7 +490,7 @@ impl JobScheduler {
             };
             let _ = tx.send(JobEnvelope {
                 job_id,
-                slot: JobSlot::CommitDetails,
+                slot: JobSlot::CommitFileDiff,
                 scope: JobScope::RepoScoped(gen_id),
                 cancel,
                 output: JobOutput::CommitFileDiffLoaded {
@@ -688,6 +706,8 @@ impl JobScheduler {
             return None;
         }
         let gen_id = self.repo_generation;
+        let repo = op.repo().to_path_buf();
+        let mutates_history = op.mutates_local_history();
         let tr = cg_core::I18n::for_lang(self.lang);
         let (job_id, cancel) = self.alloc_slot(
             JobSlot::RemoteOp,
@@ -700,7 +720,7 @@ impl JobScheduler {
         std::thread::spawn(move || {
             FsWatcher::suppress_handle_for(&suppress, Duration::from_millis(350));
             let mut engine = GitEngine::new();
-            let (toast, is_error) = execute_remote_op(&mut engine, op, tr);
+            let (toast, is_error, refreshed_account) = execute_remote_op(&mut engine, op, tr);
             FsWatcher::suppress_handle_for(&suppress, Duration::from_millis(350));
             let _ = tx.send(JobEnvelope {
                 job_id,
@@ -708,9 +728,12 @@ impl JobScheduler {
                 scope: JobScope::RepoScoped(gen_id),
                 cancel,
                 output: JobOutput::RemoteGitCompleted {
+                    repo,
+                    mutates_history,
                     toast,
                     is_error,
                     command_records: engine.command_log,
+                    refreshed_account,
                 },
             });
             ctx.request_repaint();

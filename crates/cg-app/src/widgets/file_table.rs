@@ -39,7 +39,22 @@ pub(crate) enum FileTableAction {
         path: String,
         staged: bool,
     },
+    OpenInTerminal(String),
+    RevealInFileManager(String),
+    OpenInDefaultEditor(String),
     SortColumn(FileSortColumn),
+}
+
+pub(crate) fn is_purely_staged_file(file: &FileStatusEntry) -> bool {
+    file.is_staged() && !file.is_conflicted && file.worktree_status == FileChangeKind::Clean
+}
+
+pub(crate) fn effective_file_staged(
+    is_staged_table: bool,
+    split_staged_table: bool,
+    file: &FileStatusEntry,
+) -> bool {
+    is_staged_table || (!split_staged_table && is_purely_staged_file(file))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -49,6 +64,7 @@ pub(crate) fn render_three_col_file_table_multi(
     indices: &[usize],
     files: &[FileStatusEntry],
     is_staged_table: bool,
+    split_staged_table: bool,
     max_height: f32,
     selected_paths: &BTreeSet<String>,
     selected_staged: bool,
@@ -137,6 +153,7 @@ pub(crate) fn render_three_col_file_table_multi(
                             files,
                             selected_paths,
                             is_staged_table,
+                            split_staged_table,
                             table_is_active,
                             tr,
                             palette,
@@ -224,6 +241,7 @@ fn render_file_table_row(
     all_files: &[FileStatusEntry],
     selected_paths: &BTreeSet<String>,
     is_staged_table: bool,
+    split_staged_table: bool,
     table_is_active: bool,
     tr: &'static I18n,
     palette: &ThemePalette,
@@ -234,10 +252,11 @@ fn render_file_table_row(
     let del_fg = to_color32(palette.diff_del_fg);
     let accent_fg = to_color32(palette.accent);
     let conflict_fg = to_color32(palette.accent_amber);
+    let effective_staged = effective_file_staged(is_staged_table, split_staged_table, file);
 
     let (state_text, text_color, badge_kind) = if file.is_conflicted {
         (tr.file_state_conflicted, conflict_fg, StatusBadgeKind::Conflicted)
-    } else if is_staged_table {
+    } else if effective_staged {
         let lbl = match file.index_status {
             FileChangeKind::Added => tr.file_state_added,
             FileChangeKind::Deleted => tr.file_state_removed,
@@ -315,7 +334,7 @@ fn render_file_table_row(
     if resp.double_clicked() {
         *pending_action = Some(FileTableAction::OpenCompare {
             path: file.path.clone(),
-            staged: is_staged_table,
+            staged: effective_staged,
         });
     }
     if resp.drag_started() {
@@ -328,7 +347,7 @@ fn render_file_table_row(
             vec![file.path.clone()]
         };
         resp.dnd_set_drag_payload(FileDragPayload {
-            from_staged: is_staged_table,
+            from_staged: effective_staged,
             paths: drag_paths,
         });
     }
@@ -339,11 +358,94 @@ fn render_file_table_row(
             all_files,
             selected_paths,
             is_staged_table,
+            split_staged_table,
             table_is_active,
             tr,
             pending_action,
         );
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_file_row_multi_menu(
+    ui: &mut egui::Ui,
+    all_files: &[FileStatusEntry],
+    selected_paths: &BTreeSet<String>,
+    is_staged_table: bool,
+    split_staged_table: bool,
+    tr: &'static I18n,
+    pending_action: &mut Option<FileTableAction>,
+) -> bool {
+    let count = selected_paths.len();
+    ui.label(RichText::new(format!("{count} {}", tr.files_selected_count)).strong().size(11.5));
+    ui.separator();
+    let (stage_paths, unstage_paths): (Vec<String>, Vec<String>) = if split_staged_table {
+        let batch: Vec<String> = selected_paths.iter().cloned().collect();
+        if is_staged_table {
+            (Vec::new(), batch)
+        } else {
+            (batch, Vec::new())
+        }
+    } else {
+        let st = selected_paths
+            .iter()
+            .filter(|p| {
+                all_files.iter().any(|f| {
+                    &f.path == *p
+                        && !f.is_unchanged()
+                        && (f.worktree_status != FileChangeKind::Clean || f.is_conflicted)
+                })
+            })
+            .cloned()
+            .collect();
+        let unst = selected_paths
+            .iter()
+            .filter(|p| all_files.iter().any(|f| &f.path == *p && f.is_staged()))
+            .cloned()
+            .collect();
+        (st, unst)
+    };
+    if !stage_paths.is_empty()
+        && ui
+            .button(format!("+ {} ({})", tr.files_stage_selected, stage_paths.len()))
+            .clicked()
+    {
+        ui.close_menu();
+        *pending_action = Some(FileTableAction::StageSelected(stage_paths));
+        return true;
+    }
+    if !unstage_paths.is_empty()
+        && ui
+            .button(format!("- {} ({})", tr.files_unstage_selected, unstage_paths.len()))
+            .clicked()
+    {
+        ui.close_menu();
+        *pending_action = Some(FileTableAction::UnstageSelected(unstage_paths));
+        return true;
+    }
+    let discard_items: Vec<(String, bool)> = selected_paths
+        .iter()
+        .filter_map(|p| {
+            all_files.iter().find(|f| &f.path == p).and_then(|f| {
+                if f.is_unchanged() {
+                    None
+                } else {
+                    Some((p.clone(), f.worktree_status == FileChangeKind::Untracked))
+                }
+            })
+        })
+        .collect();
+    if !discard_items.is_empty()
+        && ui
+            .button(format!("{} ({})...", tr.files_discard_selected, discard_items.len()))
+            .clicked()
+    {
+        ui.close_menu();
+        *pending_action = Some(FileTableAction::DiscardSelected(discard_items));
+        return true;
+    }
+    ui.separator();
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -353,66 +455,46 @@ fn render_file_row_context_menu(
     all_files: &[FileStatusEntry],
     selected_paths: &BTreeSet<String>,
     is_staged_table: bool,
+    split_staged_table: bool,
     table_is_active: bool,
     tr: &'static I18n,
     pending_action: &mut Option<FileTableAction>,
 ) {
     let multi_active =
         table_is_active && selected_paths.len() > 1 && selected_paths.contains(&file.path);
-    if multi_active {
-        let count = selected_paths.len();
-        ui.label(RichText::new(format!("{count} {}", tr.files_selected_count)).strong().size(11.5));
-        ui.separator();
-        let batch_paths: Vec<String> = selected_paths.iter().cloned().collect();
-        if !is_staged_table
-            && ui
-                .button(format!("+ {} ({count})", tr.files_stage_selected))
-                .clicked()
-        {
-            ui.close_menu();
-            *pending_action = Some(FileTableAction::StageSelected(batch_paths));
-            return;
-        }
-        if is_staged_table
-            && ui
-                .button(format!("- {} ({count})", tr.files_unstage_selected))
-                .clicked()
-        {
-            ui.close_menu();
-            *pending_action = Some(FileTableAction::UnstageSelected(batch_paths));
-            return;
-        }
-        let discard_items: Vec<(String, bool)> = selected_paths
-            .iter()
-            .filter_map(|p| {
-                all_files.iter().find(|f| &f.path == p).and_then(|f| {
-                    if f.is_unchanged() {
-                        None
-                    } else {
-                        Some((p.clone(), f.worktree_status == FileChangeKind::Untracked))
-                    }
-                })
-            })
-            .collect();
-        if !discard_items.is_empty()
-            && ui
-                .button(format!("{} ({})...", tr.files_discard_selected, discard_items.len()))
-                .clicked()
-        {
-            ui.close_menu();
-            *pending_action = Some(FileTableAction::DiscardSelected(discard_items));
-            return;
-        }
-        ui.separator();
+    if multi_active
+        && render_file_row_multi_menu(
+            ui,
+            all_files,
+            selected_paths,
+            is_staged_table,
+            split_staged_table,
+            tr,
+            pending_action,
+        )
+    {
+        return;
     }
+
+    let show_stage = if split_staged_table {
+        !is_staged_table
+    } else {
+        !file.is_unchanged()
+            && (file.worktree_status != FileChangeKind::Clean || file.is_conflicted)
+    };
+    let show_unstage = if split_staged_table {
+        is_staged_table
+    } else {
+        file.is_staged()
+    };
 
     ui.label(RichText::new(&file.path).strong().size(11.5));
     ui.separator();
-    if !is_staged_table && ui.button(format!("+ {}", tr.tb_stage)).clicked() {
+    if show_stage && ui.button(format!("+ {}", tr.tb_stage)).clicked() {
         ui.close_menu();
         *pending_action = Some(FileTableAction::Stage(file.path.clone()));
     }
-    if is_staged_table && ui.button(format!("- {}", tr.tb_unstage)).clicked() {
+    if show_unstage && ui.button(format!("- {}", tr.tb_unstage)).clicked() {
         ui.close_menu();
         *pending_action = Some(FileTableAction::Unstage(file.path.clone()));
     }
@@ -435,5 +517,18 @@ fn render_file_row_context_menu(
     if ui.button(tr.tb_blame).clicked() {
         ui.close_menu();
         *pending_action = Some(FileTableAction::OpenBlame(file.path.clone()));
+    }
+    ui.separator();
+    if ui.button(tr.os_open_terminal).clicked() {
+        ui.close_menu();
+        *pending_action = Some(FileTableAction::OpenInTerminal(file.path.clone()));
+    }
+    if ui.button(tr.os_reveal_file_manager).clicked() {
+        ui.close_menu();
+        *pending_action = Some(FileTableAction::RevealInFileManager(file.path.clone()));
+    }
+    if ui.button(tr.os_open_default_editor).clicked() {
+        ui.close_menu();
+        *pending_action = Some(FileTableAction::OpenInDefaultEditor(file.path.clone()));
     }
 }

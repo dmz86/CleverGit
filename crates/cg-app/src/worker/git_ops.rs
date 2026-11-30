@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
-use cg_core::{CompiledRefGroupRule, GitFlowConfig};
-use cg_git::{CloneAuth, GitEngine, ResetMode};
+use cg_core::{CompiledRefGroupRule, GitFlowConfig, HostingAccount};
+use cg_git::{GitEngine, ResetMode};
 use eframe::egui;
 
 use super::scheduler::JobScope;
@@ -29,6 +29,7 @@ pub(crate) enum LocalGitOp {
         signoff: bool,
         allow_empty: bool,
         gpg_sign: bool,
+        no_verify: bool,
     },
     ApplyPatchToIndex {
         repo: PathBuf,
@@ -279,6 +280,39 @@ pub(crate) enum LocalGitOp {
     OpenDroppedRepo {
         path: PathBuf,
     },
+    RestoreUndo {
+        repo: PathBuf,
+        record: cg_git::GitUndoRecord,
+    },
+}
+
+impl LocalGitOp {
+    pub(crate) fn invalidates_undo_history(&self) -> bool {
+        match self {
+            Self::CherryPick { .. }
+            | Self::RevertCommit { .. }
+            | Self::RebaseOnto { .. }
+            | Self::RebaseWithOptions { .. }
+            | Self::InteractiveRebase { .. }
+            | Self::JournalSquashTopCommits { .. }
+            | Self::UndoLastCommit { .. }
+            | Self::ContinueActiveOperation { .. }
+            | Self::SkipActiveOperation { .. }
+            | Self::AbortActiveOperation { .. }
+            | Self::BisectMark { .. }
+            | Self::StashBranch { .. }
+            | Self::GitFlowInit { .. }
+            | Self::GitFlowStartFeature { .. }
+            | Self::GitFlowFinishFeature { .. }
+            | Self::GitFlowStartRelease { .. }
+            | Self::GitFlowFinishRelease { .. }
+            | Self::GitFlowStartHotfix { .. }
+            | Self::GitFlowFinishHotfix { .. }
+            | Self::GitFlowStartSupport { .. } => true,
+            Self::CreateBranch { checkout, .. } => *checkout,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,23 +335,23 @@ pub(crate) enum RemoteGitOp {
         repo: PathBuf,
         rebase: bool,
         autostash: bool,
-        auth: Option<CloneAuth>,
+        acct: Option<HostingAccount>,
     },
     Push {
         repo: PathBuf,
         force_with_lease: bool,
         push_tags: bool,
-        auth: Option<CloneAuth>,
+        acct: Option<HostingAccount>,
     },
     Sync {
         repo: PathBuf,
         rebase: bool,
         autostash: bool,
-        auth: Option<CloneAuth>,
+        acct: Option<HostingAccount>,
     },
     FetchAll {
         repo: PathBuf,
-        auth: Option<CloneAuth>,
+        acct: Option<HostingAccount>,
     },
     Gc {
         repo: PathBuf,
@@ -325,14 +359,32 @@ pub(crate) enum RemoteGitOp {
     PruneRemote {
         repo: PathBuf,
         name: String,
-        auth: Option<CloneAuth>,
+        acct: Option<HostingAccount>,
     },
     SubmoduleUpdate {
         repo: PathBuf,
         recursive: bool,
         init: bool,
-        auth: Option<CloneAuth>,
+        acct: Option<HostingAccount>,
     },
+}
+
+impl RemoteGitOp {
+    pub(crate) fn repo(&self) -> &std::path::Path {
+        match self {
+            Self::Pull { repo, .. }
+            | Self::Push { repo, .. }
+            | Self::Sync { repo, .. }
+            | Self::FetchAll { repo, .. }
+            | Self::Gc { repo }
+            | Self::PruneRemote { repo, .. }
+            | Self::SubmoduleUpdate { repo, .. } => repo.as_path(),
+        }
+    }
+
+    pub(crate) fn mutates_local_history(&self) -> bool {
+        matches!(self, Self::Pull { .. } | Self::Sync { .. })
+    }
 }
 
 pub(crate) struct LocalMutationTask {
@@ -394,10 +446,21 @@ fn execute_index_and_commit_op(
             signoff,
             allow_empty,
             gpg_sign,
+            no_verify,
         } => (
             repo.clone(),
             engine
-                .commit_with_options(repo, message, *amend, *signoff, *allow_empty, *gpg_sign)
+                .commit_with_full_options(
+                    repo,
+                    message,
+                    cg_git::CommitOptions {
+                        amend: *amend,
+                        signoff: *signoff,
+                        allow_empty: *allow_empty,
+                        gpg_sign: *gpg_sign,
+                        no_verify: *no_verify,
+                    },
+                )
                 .map(|_| ())
                 .map_err(|e| e.to_string()),
             None,
@@ -646,6 +709,14 @@ fn execute_history_and_repo_op(
             }
             (folder.clone(), Ok(()), Some(folder.clone()))
         }
+        LocalGitOp::RestoreUndo { repo, record } => (
+            repo.clone(),
+            engine
+                .restore_undo_record(repo, record)
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            None,
+        ),
         other => crate::worker::git_ops_workflows::execute_workflow_local_op(engine, other, tr),
     }
 }

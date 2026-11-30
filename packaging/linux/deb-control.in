@@ -1,0 +1,12 @@
+Package: clevergit
+Version: @VERSION@
+Section: vcs
+Priority: optional
+Architecture: @ARCH@
+Maintainer: CleverGit Contributors <maintainers@clevergit.dev>
+Depends: libc6, libgcc-s1, git, openssh-client, xdg-utils
+Recommends: libgl1 | libegl1, libx11-6, libwayland-client0, libxkbcommon0
+Description: CleverGit 2.2 — Obsidian Studio cross-platform Git client
+ CleverGit is a fast desktop Git client written in Rust featuring an
+ interactive commit log graph, conflict solver, stacked branches/PRs,
+ hosting provider integrations, SSH key manager, and monorepo tools.

@@ -1,50 +1,12 @@
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
 
-use cg_core::{I18n, RepositoryEntry};
+use cg_core::I18n;
 use cg_diff::{BlameLineEntry, DeepGitOriginStep, FileDiffDocument};
 use cg_git::RepositorySnapshot;
 
 use super::caches::stable_hash;
 
-#[derive(Debug, Clone)]
-pub(crate) enum SidebarRepoRow {
-    ActiveRepoRoot {
-        repo_idx: usize,
-        is_expanded: bool,
-        is_selected: bool,
-    },
-    Directory {
-        rel_path: String,
-        display_name: String,
-        depth: usize,
-        is_dirty: bool,
-        has_children: bool,
-        is_expanded: bool,
-        is_selected: bool,
-    },
-    InactiveRepo {
-        repo_idx: usize,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SidebarRepoKey {
-    snapshot_gen: u64,
-    repos_hash: u64,
-    active_repo_hash: u64,
-    expanded_repos_hash: u64,
-    expanded_dirs_hash: u64,
-    selected_dir_hash: u64,
-}
-
-#[derive(Default)]
-pub(crate) struct CachedSidebarRepoRows {
-    last_key: Option<SidebarRepoKey>,
-    pub(crate) rows: Vec<SidebarRepoRow>,
-}
-
-fn hash_unordered_paths<'a>(iter: impl Iterator<Item = &'a PathBuf>) -> u64 {
+pub(crate) fn hash_unordered_strs<'a>(iter: impl Iterator<Item = &'a str>) -> u64 {
     let mut acc = 0u64;
     let mut count = 0u64;
     for item in iter {
@@ -52,136 +14,6 @@ fn hash_unordered_paths<'a>(iter: impl Iterator<Item = &'a PathBuf>) -> u64 {
         count += 1;
     }
     acc ^ count
-}
-
-fn hash_unordered_strs<'a>(iter: impl Iterator<Item = &'a str>) -> u64 {
-    let mut acc = 0u64;
-    let mut count = 0u64;
-    for item in iter {
-        acc = acc.wrapping_add(stable_hash(item).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        count += 1;
-    }
-    acc ^ count
-}
-
-impl CachedSidebarRepoRows {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn ensure_updated(
-        &mut self,
-        snapshot_gen: u64,
-        repositories: &[RepositoryEntry],
-        active_repo: Option<&PathBuf>,
-        snapshot: &RepositorySnapshot,
-        expanded_repos: &HashSet<PathBuf>,
-        expanded_dirs: &HashSet<String>,
-        selected_dir: Option<&str>,
-    ) {
-        let mut repos_h = 0u64;
-        for r in repositories {
-            repos_h = repos_h
-                .wrapping_mul(31)
-                .wrapping_add(stable_hash(&r.path) ^ stable_hash(&r.name));
-        }
-
-        let key = SidebarRepoKey {
-            snapshot_gen,
-            repos_hash: repos_h,
-            active_repo_hash: stable_hash(&active_repo),
-            expanded_repos_hash: hash_unordered_paths(expanded_repos.iter()),
-            expanded_dirs_hash: hash_unordered_strs(expanded_dirs.iter().map(String::as_str)),
-            selected_dir_hash: stable_hash(&selected_dir),
-        };
-        if self.last_key.as_ref() == Some(&key) {
-            return;
-        }
-
-        self.rows.clear();
-        let dirty_dirs = collect_dirty_dirs(snapshot);
-        let dirs_with_children = collect_parent_dirs(&snapshot.directories);
-
-        for (repo_idx, entry) in repositories.iter().enumerate() {
-            if active_repo == Some(&entry.path) {
-                let repo_open = expanded_repos.contains(&entry.path);
-                self.rows.push(SidebarRepoRow::ActiveRepoRoot {
-                    repo_idx,
-                    is_expanded: repo_open,
-                    is_selected: selected_dir.is_none(),
-                });
-                if repo_open {
-                    self.push_visible_dirs(
-                        &snapshot.directories,
-                        &dirty_dirs,
-                        &dirs_with_children,
-                        expanded_dirs,
-                        selected_dir,
-                    );
-                }
-            } else {
-                self.rows.push(SidebarRepoRow::InactiveRepo { repo_idx });
-            }
-        }
-
-        self.last_key = Some(key);
-    }
-
-    fn push_visible_dirs(
-        &mut self,
-        directories: &[String],
-        dirty_dirs: &HashSet<String>,
-        dirs_with_children: &HashSet<String>,
-        expanded_dirs: &HashSet<String>,
-        selected_dir: Option<&str>,
-    ) {
-        for dir in directories {
-            let mut all_ancestors_open = true;
-            let mut scan = dir.as_str();
-            while let Some((parent, _)) = scan.rsplit_once('/') {
-                if !expanded_dirs.contains(parent) {
-                    all_ancestors_open = false;
-                    break;
-                }
-                scan = parent;
-            }
-            if !all_ancestors_open {
-                continue;
-            }
-            let depth = dir.matches('/').count();
-            let folder_name = dir.rsplit('/').next().unwrap_or(dir).to_string();
-            self.rows.push(SidebarRepoRow::Directory {
-                rel_path: dir.clone(),
-                display_name: folder_name,
-                depth,
-                is_dirty: dirty_dirs.contains(dir),
-                has_children: dirs_with_children.contains(dir),
-                is_expanded: expanded_dirs.contains(dir),
-                is_selected: selected_dir == Some(dir.as_str()),
-            });
-        }
-    }
-}
-
-fn collect_dirty_dirs(snapshot: &RepositorySnapshot) -> HashSet<String> {
-    let mut dirty_dirs = HashSet::new();
-    for f in &snapshot.files {
-        if f.is_unstaged() || f.is_staged() {
-            let mut cur = f.path.as_str();
-            while let Some((p, _)) = cur.rsplit_once('/') {
-                dirty_dirs.insert(p.to_string());
-                cur = p;
-            }
-        }
-    }
-    dirty_dirs
-}
-
-fn collect_parent_dirs(directories: &[String]) -> HashSet<String> {
-    let mut out = HashSet::new();
-    for d in directories {
-        if let Some((parent, _)) = d.rsplit_once('/') {
-            out.insert(parent.to_string());
-        }
-    }
-    out
 }
 
 #[derive(Debug, Clone)]

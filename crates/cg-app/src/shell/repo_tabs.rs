@@ -136,7 +136,7 @@ impl CleverGitApp {
                 .corner_radius(CornerRadius::same(4))
                 .inner_margin(egui::Margin::symmetric(8, 2));
 
-            frame.show(ui, |ui| {
+            let frame_resp = frame.show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
                     let btn = ui.add(
@@ -151,6 +151,9 @@ impl CleverGitApp {
                     if btn.clicked() && !is_active {
                         *switch_to = Some(repo_path.to_path_buf());
                     }
+                    if can_close && btn.middle_clicked() {
+                        *close_tab = Some(repo_path.to_path_buf());
+                    }
                     if can_close {
                         let close_btn = ui
                             .add(
@@ -163,12 +166,19 @@ impl CleverGitApp {
                                 .min_size(Vec2::new(14.0, 14.0)),
                             )
                             .on_hover_text(tr.tab_close);
-                        if close_btn.clicked() {
+                        if close_btn.clicked() || close_btn.middle_clicked() {
                             *close_tab = Some(repo_path.to_path_buf());
                         }
                     }
                 });
             });
+            if can_close
+                && close_tab.is_none()
+                && ui.rect_contains_pointer(frame_resp.response.rect)
+                && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Middle))
+            {
+                *close_tab = Some(repo_path.to_path_buf());
+            }
         });
     }
 }

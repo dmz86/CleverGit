@@ -27,6 +27,7 @@ pub(crate) struct ParityExtensionsState {
     pub(crate) log_path_filter: String,
     pub(crate) log_visible_branches: HashSet<String>,
     pub(crate) log_filtered_commits: Option<Vec<CommitNode>>,
+    pub(crate) log_query: crate::views::log_graph::filters::LogHistoryQueryState,
     pub(crate) log_virtual_wt_selected: bool,
     pub(crate) show_overlap_column: bool,
     pub(crate) commit_overlaps: HashMap<String, CommitOverlapInfo>,
@@ -50,6 +51,8 @@ pub(crate) struct ParityExtensionsState {
 
     // Commit message Spell Checker cache
     pub(crate) spell_checker: CommitSpellChecker,
+    pub(crate) last_spell_gui_lang: cg_core::AppLanguage,
+    pub(crate) last_spell_config: cg_core::SpellCheckConfig,
     pub(crate) last_spell_text: String,
     pub(crate) misspelled_words: Vec<MisspelledWord>,
 
@@ -158,6 +161,7 @@ impl ParityExtensionsState {
             log_path_filter: String::new(),
             log_visible_branches: HashSet::new(),
             log_filtered_commits: None,
+            log_query: Default::default(),
             log_virtual_wt_selected: false,
             show_overlap_column: true,
             commit_overlaps: HashMap::new(),
@@ -174,7 +178,12 @@ impl ParityExtensionsState {
             reword_draft: String::new(),
             reword_target_is_signed: false,
             journal_aux_commits: None,
-            spell_checker: CommitSpellChecker::from_config(&cfg.spell_check),
+            spell_checker: CommitSpellChecker::from_config_for_language(
+                &cfg.spell_check,
+                cfg.language.resolve(),
+            ),
+            last_spell_gui_lang: cfg.language.resolve(),
+            last_spell_config: cfg.spell_check.clone(),
             last_spell_text: String::new(),
             misspelled_words: Vec::new(),
             feature_flow_open: false,
@@ -240,6 +249,7 @@ impl ParityExtensionsState {
 
     pub(crate) fn reset_for_repo_switch(&mut self) {
         self.log_filtered_commits = None;
+        self.log_query.reset_for_repo_switch();
         self.log_visible_branches.clear();
         self.log_virtual_wt_selected = false;
         self.commit_overlaps.clear();
@@ -251,18 +261,44 @@ impl ParityExtensionsState {
         self.pending_branch_drop = None;
         self.active_split_commit_oid = None;
         self.active_modify_commit_oid = None;
+        self.reword_modal_open = false;
+        self.reword_target_oid.clear();
+        self.reword_draft.clear();
+        self.reword_target_is_signed = false;
+        self.feature_flow_open = false;
+        self.lfs_modal_open = false;
+        self.gerrit_modal_open = false;
+        self.jira_picker_open = false;
+        self.jira_resolve_modal_open = false;
+        self.jira_resolve_candidates.clear();
+        self.agents_modal_open = false;
         self.journal_aux_commits = None;
         self.lfs_remote_status = None;
         self.agent_sessions.clear();
     }
 
-    pub(crate) fn refresh_spell_checker(&mut self, cfg: &cg_core::SpellCheckConfig) {
-        self.spell_checker = CommitSpellChecker::from_config(cfg);
+    pub(crate) fn refresh_spell_checker(
+        &mut self,
+        cfg: &cg_core::SpellCheckConfig,
+        gui_lang: cg_core::AppLanguage,
+    ) {
+        self.spell_checker = CommitSpellChecker::from_config_for_language(cfg, gui_lang);
+        self.last_spell_gui_lang = gui_lang;
+        self.last_spell_config = cfg.clone();
         self.last_spell_text.clear();
+        self.misspelled_words.clear();
     }
 
-    pub(crate) fn ensure_spell_checked(&mut self, text: &str, enabled: bool) {
-        if !enabled {
+    pub(crate) fn ensure_spell_checked(
+        &mut self,
+        text: &str,
+        cfg: &cg_core::SpellCheckConfig,
+        gui_lang: cg_core::AppLanguage,
+    ) {
+        if self.last_spell_gui_lang != gui_lang || self.last_spell_config != *cfg {
+            self.refresh_spell_checker(cfg, gui_lang);
+        }
+        if !cfg.enabled || !self.spell_checker.is_active() {
             self.misspelled_words.clear();
             self.last_spell_text.clear();
             return;
@@ -271,5 +307,49 @@ impl ParityExtensionsState {
             self.last_spell_text = text.to_string();
             self.misspelled_words = self.spell_checker.check_text(text);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cg_core::{AppLanguage, LanguagePreference, SpellCheckLanguageMode};
+
+    #[test]
+    fn spell_checker_rebuilds_on_gui_lang_and_disables_for_japanese_or_disabled_mode() {
+        let mut cfg = WorkspaceConfig {
+            language: LanguagePreference::Italian,
+            ..WorkspaceConfig::default()
+        };
+        let mut parity = ParityExtensionsState::from_config(&cfg);
+        assert!(parity.spell_checker.is_active());
+        assert_eq!(
+            parity.spell_checker.effective_language(),
+            Some(AppLanguage::Italian)
+        );
+        parity.ensure_spell_checked("correzione bug modulo", &cfg.spell_check, AppLanguage::Italian);
+        assert!(parity.misspelled_words.is_empty());
+
+        // Switching to Japanese auto-disables cleanly with zero false positives
+        parity.ensure_spell_checked("修正: ログイン処理 typo", &cfg.spell_check, AppLanguage::Japanese);
+        assert!(parity.spell_checker.is_auto_disabled_for_language());
+        assert!(!parity.spell_checker.is_active());
+        assert!(parity.misspelled_words.is_empty());
+
+        // Specific(English) overrides Japanese GUI language
+        cfg.spell_check.language_mode = SpellCheckLanguageMode::Specific(AppLanguage::English);
+        parity.ensure_spell_checked("Fix comit mesage", &cfg.spell_check, AppLanguage::Japanese);
+        assert!(parity.spell_checker.is_active());
+        assert_eq!(
+            parity.spell_checker.effective_language(),
+            Some(AppLanguage::English)
+        );
+        assert!(parity.misspelled_words.iter().any(|m| m.word == "comit"));
+
+        // Disabled mode clears misspelled words
+        cfg.spell_check.language_mode = SpellCheckLanguageMode::Disabled;
+        parity.ensure_spell_checked("Fix comit mesage", &cfg.spell_check, AppLanguage::English);
+        assert!(!parity.spell_checker.is_active());
+        assert!(parity.misspelled_words.is_empty());
     }
 }

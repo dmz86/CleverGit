@@ -4,7 +4,36 @@ use cg_git::ResetMode;
 use crate::state::PendingConfirmAction;
 use crate::worker::LocalGitOp;
 
+fn repo_badge_prefix(repo: &std::path::Path) -> Option<String> {
+    repo.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let disp = repo.display().to_string();
+            (!disp.trim().is_empty()).then_some(disp)
+        })
+}
+
 pub(crate) fn confirm_action_dialog_copy(
+    action: &PendingConfirmAction,
+    tr: &'static I18n,
+) -> (String, String, String) {
+    let (base_title, base_msg, confirm_label) = confirm_action_dialog_raw_copy(action, tr);
+    if let Some(repo_name) = repo_badge_prefix(action.repo_path())
+        && !base_title.is_empty()
+    {
+        (
+            format!("[{repo_name}] {base_title}"),
+            format!("[{repo_name}] {base_msg}"),
+            confirm_label,
+        )
+    } else {
+        (base_title, base_msg, confirm_label)
+    }
+}
+
+fn confirm_action_dialog_raw_copy(
     action: &PendingConfirmAction,
     tr: &'static I18n,
 ) -> (String, String, String) {

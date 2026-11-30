@@ -379,6 +379,9 @@ impl CleverGitApp {
                                     tr.clone_ssh_rescan_btn,
                                 );
                             }
+                            if ui.small_button(tr.ssh_mgr_title).clicked() {
+                                self.open_ssh_keys_modal(ctx);
+                            }
                         });
                     });
                     ui.add_space(6.0);
@@ -417,25 +420,23 @@ impl CleverGitApp {
                         }
                     });
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.checkbox(
                             &mut self.clone_wizard.clone_ssh_accept_new_host_key,
                             tr.clone_ssh_accept_new_chk,
                         );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add_enabled(
-                                    !self.jobs.is_clone_busy()
-                                        && !target_url_or_host.trim().is_empty(),
-                                    egui::Button::new(
-                                        RichText::new(tr.clone_ssh_test_btn).strong(),
-                                    ),
-                                )
-                                .clicked()
-                            {
-                                self.spawn_clone_test_ssh(ctx, target_url_or_host);
-                            }
-                        });
+                        if ui
+                            .add_enabled(
+                                !self.jobs.is_clone_busy()
+                                    && !target_url_or_host.trim().is_empty(),
+                                egui::Button::new(
+                                    RichText::new(tr.clone_ssh_test_btn).strong(),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            self.spawn_clone_test_ssh(ctx, target_url_or_host);
+                        }
                     });
                     if !self.clone_wizard.clone_ssh_status_msg.is_empty() {
                         ui.add_space(4.0);

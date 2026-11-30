@@ -139,16 +139,50 @@ impl CleverGitApp {
                 self.spawn_clone_fetch_repos(ctx);
             }
 
+            let hosting_busy = self.jobs.is_hosting_busy();
+            let selected_idx = self.clone_wizard.clone_provider_account_idx;
+            let selected_needs_relogin = self
+                .config
+                .hosting_accounts
+                .get(selected_idx)
+                .is_some_and(|a| {
+                    a.effective_kind().supports_oauth_sso()
+                        && (!a.verified
+                            || a.token.trim().is_empty()
+                            || self.clone_wizard.clone_status_is_error == Some(true))
+                });
+            let warn_col = to_color32(self.palette.wt_index_modified);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if hosting_busy {
+                    if ui.small_button(tr.clone_btn_cancel).clicked() {
+                        self.cancel_hosting_job();
+                    }
+                    ui.spinner();
+                }
                 if ui
                     .add_enabled(
-                        !self.jobs.is_hosting_busy(),
+                        !hosting_busy,
                         egui::Button::new(tr.clone_btn_refresh_repos)
                             .corner_radius(CornerRadius::same(6)),
                     )
                     .clicked()
                 {
                     self.spawn_clone_fetch_repos(ctx);
+                }
+                if selected_needs_relogin
+                    && ui
+                        .add_enabled(
+                            !hosting_busy,
+                            egui::Button::new(
+                                RichText::new(tr.hosting_btn_relogin_oauth)
+                                    .strong()
+                                    .color(warn_col),
+                            )
+                            .corner_radius(CornerRadius::same(6)),
+                        )
+                        .clicked()
+                {
+                    self.spawn_hosting_oauth_relogin(ctx, selected_idx);
                 }
                 ui.menu_button(tr.clone_btn_connect_oauth, |ui| {
                     for &kind in &[
@@ -508,19 +542,18 @@ impl CleverGitApp {
         muted_col: egui::Color32,
     ) {
         let tr = self.config.i18n();
-        let current_acct = self
-            .config
-            .hosting_accounts
-            .get(self.clone_wizard.clone_provider_account_idx)
-            .cloned();
-        let needs_token = current_acct
-            .as_ref()
-            .map(|a| a.token.trim().is_empty())
-            .unwrap_or(false);
+        let selected_idx = self.clone_wizard.clone_provider_account_idx;
+        let current_acct = self.config.hosting_accounts.get(selected_idx).cloned();
+        let needs_reauth = current_acct.as_ref().is_some_and(|a| {
+            a.effective_kind().supports_oauth_sso()
+                && (a.token.trim().is_empty()
+                    || !a.verified
+                    || self.clone_wizard.clone_status_is_error == Some(true))
+        });
 
         ui.vertical_centered(|ui| {
             ui.add_space(16.0);
-            if needs_token {
+            if needs_reauth {
                 if let Some(acct) = current_acct {
                     let kind = acct.effective_kind();
                     ui.label(
@@ -530,11 +563,12 @@ impl CleverGitApp {
                     );
                     ui.add_space(6.0);
                     if ui
-                        .add(
+                        .add_enabled(
+                            !self.jobs.is_hosting_busy(),
                             egui::Button::new(
                                 RichText::new(format!(
                                     "{} - {}",
-                                    tr.clone_connect_oauth,
+                                    tr.hosting_btn_relogin_oauth,
                                     kind.label()
                                 ))
                                 .strong()
@@ -548,7 +582,7 @@ impl CleverGitApp {
                     {
                         self.hosting_ui.hosting_wizard_kind = kind;
                         self.hosting_ui.hosting_wizard_host_url = acct.host_url.clone();
-                        self.spawn_hosting_oauth_flow(ctx, kind, acct.host_url);
+                        self.spawn_hosting_oauth_relogin(ctx, selected_idx);
                     }
                 }
             } else if self.clone_wizard.clone_provider_repos.is_empty() {

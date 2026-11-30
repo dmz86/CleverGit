@@ -3,6 +3,7 @@ use cg_git::AgentSession;
 use eframe::egui::{self, CornerRadius, RichText, Stroke};
 
 use crate::app::CleverGitApp;
+use crate::modals::{DetachedDialogSpec, dialog_frame_colors, show_detached_dialog};
 use crate::theme::palette::{panel_border_color, to_color32};
 use crate::worker::parity_jobs::ParityJobOp;
 use crate::worker::{LocalGitOp, MutationPostHint};
@@ -17,15 +18,23 @@ impl CleverGitApp {
         let mut pending_parity: Option<(&'static str, ParityJobOp)> = None;
         let mut pending_cherry_pick: Option<String> = None;
         let mut inspect_commit_oid: Option<String> = None;
+        let colors = dialog_frame_colors(&self.palette);
 
-        egui::Window::new(tr.agents_title)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(680.0)
-            .default_height(500.0)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                self.render_agents_cli_and_create(ui, ctx, &mut pending_parity);
+        show_detached_dialog(
+            ctx,
+            colors,
+            DetachedDialogSpec {
+                id: "cg_coding_agents_modal",
+                title: tr.agents_title,
+                default_size: [700.0, 520.0],
+                min_size: [520.0, 360.0],
+                embedded_max_size: None,
+                resizable: true,
+                show_close_x: true,
+            },
+            &mut open,
+            |vp_ctx, ui| {
+                self.render_agents_cli_and_create(ui, vp_ctx, &mut pending_parity);
                 ui.add_space(6.0);
                 let sessions = self.parity.agent_sessions.clone();
                 if self.parity.agent_selected_slug.is_none()
@@ -42,7 +51,8 @@ impl CleverGitApp {
                 );
                 ui.add_space(6.0);
                 self.render_agents_prompt_runner(ui, &sessions, &mut pending_parity);
-            });
+            },
+        );
 
         self.parity.agents_modal_open = open;
         if let Some((lbl, op)) = pending_parity {

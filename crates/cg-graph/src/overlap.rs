@@ -28,32 +28,48 @@ pub fn compute_commit_overlaps(
     commit_files: &HashMap<String, Vec<String>>,
     anchor_oid: Option<&str>,
 ) -> HashMap<String, CommitOverlapInfo> {
-    let mut file_to_commits: HashMap<&str, usize> = HashMap::new();
-    let mut sets: HashMap<&str, HashSet<&str>> = HashMap::with_capacity(commit_oids.len());
+    let mut file_to_commit_indices: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut commit_unique_files: Vec<Vec<&str>> = Vec::with_capacity(commit_oids.len());
+    let mut anchor_set: Option<HashSet<&str>> = None;
 
-    for oid in commit_oids {
+    for (idx, oid) in commit_oids.iter().enumerate() {
         let mut set = HashSet::new();
+        let mut unique_files = Vec::new();
         if let Some(files) = commit_files.get(oid) {
             for f in files {
                 if set.insert(f.as_str()) {
-                    *file_to_commits.entry(f.as_str()).or_insert(0) += 1;
+                    unique_files.push(f.as_str());
+                    file_to_commit_indices
+                        .entry(f.as_str())
+                        .or_default()
+                        .push(idx);
                 }
             }
         }
-        sets.insert(oid.as_str(), set);
+        if anchor_oid == Some(oid.as_str()) && anchor_set.is_none() {
+            anchor_set = Some(set);
+        }
+        commit_unique_files.push(unique_files);
     }
 
-    let anchor_set: Option<&HashSet<&str>> = anchor_oid.and_then(|a| sets.get(a));
+    if anchor_set.is_none()
+        && let Some(a_oid) = anchor_oid
+        && let Some(files) = commit_files.get(a_oid)
+    {
+        anchor_set = Some(files.iter().map(String::as_str).collect());
+    }
 
+    let mut seen_peer_stamp = vec![0u32; commit_oids.len()];
     let mut out = HashMap::with_capacity(commit_oids.len());
-    for oid in commit_oids {
+
+    for (idx, oid) in commit_oids.iter().enumerate() {
         let is_anchor = anchor_oid == Some(oid.as_str());
-        let my_files = sets.get(oid.as_str());
-        let total_files = my_files.map_or(0, HashSet::len);
+        let mine = &commit_unique_files[idx];
+        let total_files = mine.len();
 
         let mut shared_files = Vec::new();
         let mut shared_with_anchor = 0usize;
-        if let (Some(mine), Some(anchor)) = (my_files, anchor_set)
+        if let Some(ref anchor) = anchor_set
             && !is_anchor
         {
             for &f in mine {
@@ -67,22 +83,18 @@ pub fn compute_commit_overlaps(
             shared_files.sort();
         }
 
-        // Count how many peers share at least one file with this commit (capped cleanly).
+        let stamp = (idx + 1) as u32;
         let mut peer_count = 0usize;
-        if let Some(mine) = my_files
-            && !mine.is_empty()
-        {
-            let has_any_shared_file = mine
-                .iter()
-                .any(|f| file_to_commits.get(f).copied().unwrap_or(0) > 1);
-            if has_any_shared_file {
-                for other_oid in commit_oids {
-                    if other_oid == oid {
-                        continue;
-                    }
-                    if let Some(other_set) = sets.get(other_oid.as_str())
-                        && mine.iter().any(|f| other_set.contains(f))
+        for &f in mine {
+            if let Some(indices) = file_to_commit_indices.get(f)
+                && indices.len() > 1
+            {
+                for &peer_idx in indices {
+                    if peer_idx != idx
+                        && commit_oids[peer_idx] != *oid
+                        && seen_peer_stamp[peer_idx] != stamp
                     {
+                        seen_peer_stamp[peer_idx] = stamp;
                         peer_count += 1;
                     }
                 }
@@ -123,5 +135,33 @@ mod tests {
         assert_eq!(overlaps["c2"].overlapping_peer_commits, 0);
         assert_eq!(overlaps["c3"].shared_with_anchor, 1);
         assert_eq!(overlaps["c3"].shared_files, vec!["src/b.rs".to_string()]);
+    }
+
+    #[test]
+    fn test_commit_overlap_inverted_index_deduplicates_multi_file_peers_linearly() {
+        // c1 and c2 share TWO files (`x.rs` and `y.rs`); peer count must still be 1 (not 2),
+        // and 1,500 disjoint commits must compute instantaneously.
+        let mut oids: Vec<String> = (0..1500).map(|i| format!("commit_{i}")).collect();
+        let mut files: HashMap<String, Vec<String>> = HashMap::new();
+        for (i, oid) in oids.iter().enumerate() {
+            files.insert(oid.clone(), vec![format!("pkg/mod_{i}.rs")]);
+        }
+        oids.push("peer_a".into());
+        oids.push("peer_b".into());
+        files.insert(
+            "peer_a".into(),
+            vec!["shared/x.rs".into(), "shared/y.rs".into(), "shared/x.rs".into()],
+        );
+        files.insert(
+            "peer_b".into(),
+            vec!["shared/x.rs".into(), "shared/y.rs".into()],
+        );
+
+        let overlaps = compute_commit_overlaps(&oids, &files, Some("peer_a"));
+        assert_eq!(overlaps["peer_a"].total_files, 2);
+        assert_eq!(overlaps["peer_a"].overlapping_peer_commits, 1);
+        assert_eq!(overlaps["peer_b"].shared_with_anchor, 2);
+        assert_eq!(overlaps["peer_b"].overlapping_peer_commits, 1);
+        assert_eq!(overlaps["commit_0"].overlapping_peer_commits, 0);
     }
 }

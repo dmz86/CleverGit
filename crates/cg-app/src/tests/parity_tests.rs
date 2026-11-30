@@ -214,6 +214,11 @@ fn ai_settings_follow_active_gui_language() {
 
     app.config.language = cg_core::LanguagePreference::English;
     assert_eq!(app.ai_settings_for_gui_language().commit_language, "eng");
+
+    app.config.ai.follow_gui_language = false;
+    app.config.ai.commit_language = "fr".to_string();
+    app.config.language = cg_core::LanguagePreference::Italian;
+    assert_eq!(app.ai_settings_for_gui_language().commit_language, "fr");
 }
 
 #[test]

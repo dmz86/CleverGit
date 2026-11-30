@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use cg_diff::{ConflictChoice, FileDiffDocument};
+use cg_diff::FileDiffDocument;
 use cg_git::{CommitFileDelta, RepositorySnapshot};
 use cg_graph::CommitGraphLayout;
 use eframe::egui;
@@ -31,15 +31,29 @@ impl CleverGitApp {
             self.report_engine_error(tr.err_config_save, err);
         }
         if let Some(dirty_repo) = self.fs_watcher.as_ref().and_then(|w| w.poll_dirty_repo())
-            && self.config.active_repo_path.as_ref() == Some(&dirty_repo)
+            && self
+                .config
+                .active_repo_path
+                .as_ref()
+                .is_some_and(|a| {
+                    crate::state::caches_repo_rows::paths_refer_to_same_repo(a, &dirty_repo)
+                })
         {
             self.request_refresh_repository(ctx);
         }
         self.poll_parity_jobs(ctx);
+        self.poll_stack_jobs(ctx);
+        self.poll_ssh_key_jobs(ctx);
+        self.poll_monorepo_jobs(ctx);
         self.poll_agy_models();
-        self.poll_file_compare_modal();
+        self.poll_commit_ergonomics();
+        self.poll_auto_fetch(ctx);
+        self.poll_file_compare_modal(ctx);
         let mut auto_fetch_clone_repos = false;
         let outputs = self.jobs.poll(ctx);
+        for acct in self.jobs.take_salvaged_accounts() {
+            self.apply_refreshed_hosting_account(Some(acct));
+        }
         for out in outputs {
             match out {
                 JobOutput::StartupReposDiscovered { .. }
@@ -70,6 +84,8 @@ impl CleverGitApp {
                 | JobOutput::HostingPullRequestsSynced { .. }
                 | JobOutput::HostingPrDetailsLoaded { .. }
                 | JobOutput::HostingPrActionCompleted { .. }
+                | JobOutput::HostingPrReviewSubmitted { .. }
+                | JobOutput::HostingPrCommentReplied { .. }
                 | JobOutput::HostingCliTokenDetected { .. }
                 | JobOutput::CloneSshKeysDiscovered { .. }
                 | JobOutput::CloneProviderReposLoaded { .. }
@@ -132,7 +148,9 @@ impl CleverGitApp {
                 self.append_command_records(command_records);
                 match result {
                     Ok((snap, layout)) => {
-                        if self.config.active_repo_path.as_ref() == Some(&repo) {
+                        if self.config.active_repo_path.as_ref().is_some_and(|a| {
+                            crate::state::caches_repo_rows::paths_refer_to_same_repo(a, &repo)
+                        }) {
                             self.apply_loaded_snapshot(ctx, snap, layout);
                         }
                     }
@@ -148,8 +166,18 @@ impl CleverGitApp {
                 command_records,
                 post_hint,
                 opened_repo,
+                undo_record,
+                is_undo_restore,
+                clear_undo_stack,
             } => {
                 self.append_command_records(command_records);
+                self.handle_mutation_undo_outcome(
+                    &repo,
+                    is_undo_restore,
+                    op_result.is_ok(),
+                    undo_record.map(|b| *b),
+                    clear_undo_stack,
+                );
                 match op_result {
                     Ok(()) => {
                         self.report_engine_ok(ok_toast);
@@ -161,9 +189,13 @@ impl CleverGitApp {
                         if let Some(snap_res) = snapshot_result {
                             match snap_res {
                                 Ok((snap, layout)) => {
-                                    if self.config.active_repo_path.as_ref() == Some(&repo)
-                                        || has_opened_repo
-                                    {
+                                    let is_active =
+                                        self.config.active_repo_path.as_ref().is_some_and(|a| {
+                                            crate::state::caches_repo_rows::paths_refer_to_same_repo(
+                                                a, &repo,
+                                            )
+                                        });
+                                    if is_active || has_opened_repo {
                                         self.apply_loaded_snapshot(ctx, snap, layout);
                                     }
                                 }
@@ -171,7 +203,14 @@ impl CleverGitApp {
                             }
                         }
                     }
-                    Err(err) => self.report_engine_error(&action_label, err),
+                    Err(err) => {
+                        let lbl = if is_undo_restore {
+                            tr.hdr_undo_git_action
+                        } else {
+                            action_label.as_str()
+                        };
+                        self.report_engine_error(lbl, err);
+                    }
                 }
             }
             _ => {}
@@ -183,7 +222,12 @@ impl CleverGitApp {
             MutationPostHint::None => {}
             MutationPostHint::ClearCommitMessage => {
                 self.selection.commit_message.clear();
+                if let Some(ref repo) = self.config.active_repo_path {
+                    self.selection.save_commit_draft(repo);
+                }
                 self.selection.commit_amend = false;
+                self.selection.commit_allow_empty = false;
+                self.selection.commit_no_verify = false;
             }
             MutationPostHint::CloseBranchModal => {
                 self.modals.new_branch_name.clear();
@@ -220,17 +264,24 @@ impl CleverGitApp {
     }
 
     fn on_opened_repo_completed(&mut self, new_repo: &Path) {
+        if let Some(prev) = self.config.active_repo_path.clone() {
+            self.selection.save_commit_draft(&prev);
+        }
         self.select_or_insert_repo_async(new_repo);
         self.layout_state.selected_directory = None;
         self.selection.reset_for_repo_switch();
+        self.selection.restore_commit_draft(new_repo);
         self.conflict.reset_for_repo_switch();
         self.hosting_ui.reset_for_repo_switch();
-        self.modals.workflows.reset_for_repo_switch();
+        self.modals.reset_for_repo_switch();
+        self.parity.reset_for_repo_switch();
+        self.undo_stack.clear();
         self.caches.bump_snapshot();
         self.caches.bump_diff();
         self.caches.bump_commit_diff();
         self.caches.bump_deepgit();
         self.jobs.advance_repo_generation();
+        self.auto_fetch.reset_timer();
         self.watch_active_repo(new_repo);
     }
 
@@ -387,260 +438,6 @@ impl CleverGitApp {
         }
     }
 
-    fn handle_remote_and_ai_output(&mut self, ctx: &egui::Context, out: JobOutput) {
-        match out {
-            JobOutput::RemoteGitCompleted {
-                toast,
-                is_error,
-                command_records,
-            } => {
-                let was_push = !is_error
-                    && command_records
-                        .iter()
-                        .any(|r| r.command_line.contains("git push"));
-                self.append_command_records(command_records);
-                self.modals.status_toast = toast;
-                self.modals.toast_is_error = is_error;
-                if was_push && self.config.jira.is_configured() {
-                    let recent_msgs: Vec<String> = self
-                        .snapshot
-                        .commits
-                        .iter()
-                        .take(10)
-                        .filter(|c| c.is_unpushed || c.is_head)
-                        .map(|c| c.subject.clone())
-                        .collect();
-                    let keys = cg_providers::extract_jira_issue_keys(
-                        &recent_msgs,
-                        &self.config.jira.project_key,
-                    );
-                    if !keys.is_empty() {
-                        self.parity.jira_resolve_candidates = keys;
-                        self.parity.jira_resolve_modal_open = true;
-                    }
-                }
-                self.request_refresh_repository(ctx);
-            }
-            JobOutput::AiCommitMessage {
-                result,
-                provider_label,
-                model,
-            } => {
-                if self.jobs.is_ai_commit_stale() {
-                    return;
-                }
-                match result {
-                    Ok(message) => {
-                        self.selection.ai_compose_error = None;
-                        self.selection.commit_message = message;
-                        let tr = self.config.i18n();
-                        self.report_engine_ok(format!(
-                            "{}: {provider_label} ({model})",
-                            tr.commit_ai_compose
-                        ));
-                    }
-                    Err(err) => {
-                        self.selection.ai_compose_error = Some(err.clone());
-                        let tr = self.config.i18n();
-                        self.report_engine_error(
-                            &format!("{} ({provider_label})", tr.commit_ai_compose),
-                            err,
-                        );
-                    }
-                }
-            }
-            JobOutput::AiTestConnection {
-                result,
-                provider_label,
-                model,
-            } => match result {
-                Ok(reply) => {
-                    let msg = format!("{provider_label} ({model}) OK: {reply}");
-                    self.selection.ai_test_feedback = Some((true, msg.clone()));
-                    self.report_engine_ok(msg);
-                }
-                Err(err) => {
-                    let msg = format!("{provider_label} ({model}): {err}");
-                    self.selection.ai_test_feedback = Some((false, msg.clone()));
-                    let tr = self.config.i18n();
-                    self.report_engine_error(
-                        &format!("{} ({provider_label})", tr.ai_test_conn_btn),
-                        err,
-                    );
-                }
-            },
-            JobOutput::AiDiffExplained { .. } | JobOutput::AiCommitExplained { .. } => {
-                self.handle_ai_detail_output(out)
-            }
-            JobOutput::AiConflictRegionResolved { .. }
-            | JobOutput::AiConflictDocumentResolved { .. } => self.handle_ai_conflict_output(out),
-            _ => {}
-        }
-    }
-
-    fn handle_ai_detail_output(&mut self, out: JobOutput) {
-        let tr = self.config.i18n();
-        match out {
-            JobOutput::AiDiffExplained {
-                file_path,
-                result,
-                provider_label,
-                model,
-            } => {
-                let is_hosting =
-                    self.config.active_perspective == cg_core::WindowPerspective::Hosting;
-                if !is_hosting
-                    && self
-                        .selection
-                        .selected_file_path
-                        .as_deref()
-                        .is_some_and(|sel| sel != file_path.as_str())
-                {
-                    return;
-                }
-                match result {
-                    Ok(explanation) => {
-                        if is_hosting {
-                            self.hosting_ui.pr_ai_error = None;
-                            self.hosting_ui.pr_ai_explanation = Some(explanation);
-                        } else {
-                            self.selection.ai_diff_error = None;
-                            self.selection.ai_diff_explanation =
-                                Some((file_path.clone(), explanation));
-                        }
-                        self.report_engine_ok(format!(
-                            "{}: {file_path} ({provider_label} / {model})",
-                            tr.dg_ai_explain
-                        ));
-                    }
-                    Err(err) => {
-                        if is_hosting {
-                            self.hosting_ui.pr_ai_error = Some(err.clone());
-                        } else {
-                            self.selection.ai_diff_error = Some(err.clone());
-                        }
-                        self.report_engine_error(
-                            &format!("{} ({provider_label})", tr.dg_ai_explain),
-                            err,
-                        );
-                    }
-                }
-            }
-            JobOutput::AiCommitExplained { oid, result } => match result {
-                Ok(explanation) => {
-                    let short_oid: String = oid.chars().take(8).collect();
-                    self.parity.custom_ai_result_title =
-                        format!("{} — {short_oid}", tr.dg_ai_explain);
-                    self.parity.custom_ai_result_body = explanation;
-                    self.parity.custom_ai_result_raw_mode = false;
-                    self.parity.custom_ai_result_allow_commit_use = false;
-                    self.parity.custom_ai_result_open = true;
-                    self.report_engine_ok(format!("{}: {short_oid}", tr.dg_ai_explain));
-                }
-                Err(err) => self.report_engine_error(tr.dg_ai_explain, err),
-            },
-            _ => {}
-        }
-    }
-
-    fn handle_ai_conflict_output(&mut self, out: JobOutput) {
-        let tr = self.config.i18n();
-        match out {
-            JobOutput::AiConflictRegionResolved {
-                conflict_id,
-                result,
-                provider_label,
-                model,
-            } => {
-                if self
-                    .jobs
-                    .is_ai_conflict_stale(&self.conflict.conflict_doc.file_path)
-                {
-                    return;
-                }
-                match result {
-                    Ok(resolved_text) => {
-                        if self
-                            .conflict
-                            .conflict_doc
-                            .conflict_region(conflict_id)
-                            .is_none()
-                        {
-                            return;
-                        }
-                        self.conflict.ai_error = None;
-                        if self.conflict.conflict_ai_popover_open {
-                            self.conflict.ai_pending_suggestion =
-                                Some((conflict_id, resolved_text));
-                            self.conflict.active_conflict_id = conflict_id;
-                        } else {
-                            self.conflict.apply_choice_with_history(
-                                conflict_id,
-                                ConflictChoice::Custom(resolved_text),
-                            );
-                        }
-                        self.report_engine_ok(format!(
-                            "{} #{conflict_id} ({provider_label} / {model})",
-                            tr.cs_ai_resolve
-                        ));
-                    }
-                    Err(err) => {
-                        self.conflict.ai_error = Some(err.clone());
-                        self.conflict.conflict_ai_popover_open = true;
-                        self.report_engine_error(
-                            &format!("{} ({provider_label})", tr.cs_ai_resolve),
-                            err,
-                        );
-                    }
-                }
-            }
-            JobOutput::AiConflictDocumentResolved {
-                result,
-                provider_label,
-                model,
-            } => match result {
-                Ok((doc, count)) => {
-                    if (!self.conflict.conflict_doc.file_path.is_empty()
-                        && self.conflict.conflict_doc.file_path != doc.file_path)
-                        || self.jobs.is_ai_conflict_stale(&doc.file_path)
-                    {
-                        return;
-                    }
-                    self.conflict.ai_error = None;
-                    let file_path = doc.file_path.clone();
-                    self.conflict.history.record_before_mutation(
-                        &self.conflict.conflict_doc,
-                        self.conflict.active_conflict_id,
-                    );
-                    self.conflict.conflict_doc = doc;
-                    if let Some(cid) = self.conflict.editing_conflict_id {
-                        self.conflict.sync_custom_buf_from_doc(cid);
-                    }
-                    self.conflict.save_guard_error = None;
-                    self.report_engine_ok(format!(
-                        "{} ({count}): {file_path} ({provider_label} / {model})",
-                        tr.cs_ai_resolve_all
-                    ));
-                }
-                Err(err) => {
-                    if self
-                        .jobs
-                        .is_ai_conflict_stale(&self.conflict.conflict_doc.file_path)
-                    {
-                        return;
-                    }
-                    self.conflict.ai_error = Some(err.clone());
-                    self.conflict.conflict_ai_popover_open = true;
-                    self.report_engine_error(
-                        &format!("{} ({provider_label})", tr.cs_ai_resolve_all),
-                        err,
-                    );
-                }
-            },
-            _ => {}
-        }
-    }
-
     pub(crate) fn apply_loaded_snapshot(
         &mut self,
         ctx: &egui::Context,
@@ -763,6 +560,132 @@ impl CleverGitApp {
         {
             self.conflict.reset_for_repo_switch();
         }
+        self.parity.log_query.all_commits_loaded = false;
+        if let Some(repo) = self.config.active_repo_path.clone().filter(|p| p.is_dir()) {
+            crate::worker::parity_jobs::spawn_parity_job(
+                ctx,
+                self.parity.job_tx.clone(),
+                crate::worker::parity_jobs::ParityJobOp::CountCommits {
+                    repo,
+                    rev_args: Vec::new(),
+                },
+            );
+        }
         self.hydrate_active_perspective(ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn undo_restore_error_toast_has_single_failed_suffix() {
+        let ctx = egui::Context::default();
+        for lang in [
+            cg_core::LanguagePreference::English,
+            cg_core::LanguagePreference::Italian,
+        ] {
+            let cfg = cg_core::WorkspaceConfig {
+                language: lang,
+                ..Default::default()
+            };
+            let mut app = CleverGitApp::new_for_test(cfg);
+            let tr = app.config.i18n();
+            app.handle_repo_and_snapshot_output(
+                &ctx,
+                JobOutput::MutationCompleted {
+                    repo: PathBuf::from("/tmp/repo"),
+                    action_label: "Unused".to_string(),
+                    ok_toast: String::new(),
+                    op_result: Err("dirty".to_string()),
+                    snapshot_result: None,
+                    command_records: Vec::new(),
+                    post_hint: MutationPostHint::None,
+                    opened_repo: None,
+                    undo_record: None,
+                    is_undo_restore: true,
+                    clear_undo_stack: false,
+                },
+            );
+            assert!(app.modals.toast_is_error);
+            assert!(
+                app.modals.status_toast.starts_with(tr.hdr_undo_git_action),
+                "unexpected toast: {}",
+                app.modals.status_toast
+            );
+            assert_eq!(
+                app.modals
+                    .status_toast
+                    .matches(tr.status_failed_suffix)
+                    .count(),
+                1,
+                "expected single failed suffix in {:?}",
+                app.modals.status_toast
+            );
+        }
+    }
+
+    #[test]
+    fn on_opened_repo_completed_resets_parity_filter_and_pagination_state() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let new_repo = tmp.path().to_path_buf();
+        let ctx = egui::Context::default();
+        let mut app = CleverGitApp::new_for_test(cg_core::WorkspaceConfig::default());
+
+        let dummy_commit = cg_git::CommitNode {
+            oid: "1111111111111111111111111111111111111111".to_string(),
+            short_oid: "1111111".to_string(),
+            parents: Vec::new(),
+            author_name: "Dev".to_string(),
+            author_email: "dev@example.com".to_string(),
+            timestamp: 1_700_000_000,
+            date_relative: "now".to_string(),
+            subject: "stale commit".to_string(),
+            body: String::new(),
+            refs: Vec::new(),
+            is_head: false,
+            is_unpushed: false,
+            is_signed: false,
+        };
+        app.parity.log_filtered_commits = Some(vec![dummy_commit.clone()]);
+        app.parity.log_query.filtered_layout =
+            Some(cg_graph::CommitGraphLayout::build_with_rules(&[dummy_commit], &[]));
+        app.parity.log_query.repo_total_commits = Some(850);
+        app.parity.log_query.all_commits_loaded = true;
+        app.parity.log_query.query_error = Some("err".to_string());
+        app.hosting_ui
+            .pr_inline_drafts
+            .push(cg_providers::InlineReviewDraft {
+                file_path: "src/lib.rs".to_string(),
+                line: 10,
+                side: "RIGHT".to_string(),
+                body: "stale draft".to_string(),
+            });
+
+        app.handle_repo_and_snapshot_output(
+            &ctx,
+            JobOutput::MutationCompleted {
+                repo: new_repo.clone(),
+                action_label: "Init".to_string(),
+                ok_toast: "Initialized".to_string(),
+                op_result: Ok(()),
+                snapshot_result: None,
+                command_records: Vec::new(),
+                post_hint: MutationPostHint::None,
+                opened_repo: Some(new_repo),
+                undo_record: None,
+                is_undo_restore: false,
+                clear_undo_stack: false,
+            },
+        );
+
+        assert!(app.parity.log_filtered_commits.is_none());
+        assert!(app.parity.log_query.filtered_layout.is_none());
+        assert!(app.parity.log_query.repo_total_commits.is_none());
+        assert!(!app.parity.log_query.all_commits_loaded);
+        assert!(app.parity.log_query.query_error.is_none());
+        assert!(app.hosting_ui.pr_inline_drafts.is_empty());
     }
 }

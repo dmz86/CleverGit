@@ -314,4 +314,83 @@ impl CleverGitApp {
             self.modals.toast_is_error = false;
         }
     }
+
+    pub(crate) fn spawn_pr_submit_review(&mut self, ctx: &egui::Context, pr_number: u64) {
+        if self.jobs.is_hosting_busy() {
+            return;
+        }
+        let event = self.hosting_ui.pr_review_event;
+        let body = self.hosting_ui.pr_review_summary.trim().to_string();
+        let inline_comments = self.hosting_ui.pr_inline_drafts.clone();
+        if event == cg_providers::PrReviewEvent::Comment
+            && body.is_empty()
+            && inline_comments.is_empty()
+        {
+            return;
+        }
+        let Some((acct, _kind, slug)) = self.resolve_hosting_remote_target(true) else {
+            return;
+        };
+        let tr = self.config.i18n();
+        let msg = format!("{} #{pr_number}...", tr.pr_review_submit_btn);
+        if self
+            .jobs
+            .dispatch_hosting_op(
+                ctx,
+                HostingJobOp::SubmitPrReview {
+                    acct,
+                    slug,
+                    pr_number,
+                    event,
+                    body,
+                    inline_comments,
+                },
+                msg.clone(),
+            )
+            .is_some()
+        {
+            self.modals.status_toast = msg;
+            self.modals.toast_is_error = false;
+        }
+    }
+
+    pub(crate) fn spawn_pr_reply_comment(
+        &mut self,
+        ctx: &egui::Context,
+        pr_number: u64,
+        thread_or_comment_id: String,
+        body: String,
+    ) {
+        if self.jobs.is_hosting_busy() {
+            return;
+        }
+        let tid = thread_or_comment_id.trim().to_string();
+        let reply_body = body.trim().to_string();
+        if tid.is_empty() || reply_body.is_empty() {
+            return;
+        }
+        let Some((acct, _kind, slug)) = self.resolve_hosting_remote_target(true) else {
+            return;
+        };
+        let tr = self.config.i18n();
+        let msg = format!("{} #{pr_number}...", tr.pr_inline_post_reply);
+        if self
+            .jobs
+            .dispatch_hosting_op(
+                ctx,
+                HostingJobOp::ReplyToPrComment {
+                    acct,
+                    slug,
+                    pr_number,
+                    thread_or_comment_id: tid,
+                    body: reply_body,
+                },
+                msg.clone(),
+            )
+            .is_some()
+        {
+            self.modals.status_toast = msg;
+            self.modals.toast_is_error = false;
+        }
+    }
 }

@@ -5,6 +5,7 @@ use cg_git::ResetMode;
 use eframe::egui::{self, Align, Layout, RichText};
 
 use crate::app::CleverGitApp;
+use crate::modals::{DetachedDialogSpec, dialog_frame_colors, show_detached_dialog};
 use crate::state::{PendingConfirmAction, RepoManagerTab};
 use crate::theme::to_color32;
 use crate::worker::{LocalGitOp, MutationPostHint};
@@ -18,13 +19,23 @@ impl CleverGitApp {
         let mut open = self.modals.workflows.repo_managers.open;
         let mut close_now = false;
         let mut load_reflog = false;
+        let colors = dialog_frame_colors(&self.palette);
 
-        egui::Window::new(tr.mgr_title)
-            .collapsible(false)
-            .resizable(true)
-            .default_size([720.0, 480.0])
-            .open(&mut open)
-            .show(ctx, |ui| {
+        show_detached_dialog(
+            ctx,
+            colors,
+            DetachedDialogSpec {
+                id: "cg_repo_managers_modal",
+                title: tr.mgr_title,
+                default_size: [740.0, 500.0],
+                min_size: [540.0, 340.0],
+                embedded_max_size: None,
+                resizable: true,
+                show_close_x: true,
+            },
+            &mut open,
+            |vp_ctx, ui| {
+                self.render_modal_inline_error_strip(ui);
                 ui.horizontal(|ui| {
                     let st = &mut self.modals.workflows.repo_managers;
                     for (tab, label) in [
@@ -46,10 +57,10 @@ impl CleverGitApp {
                 });
                 ui.separator();
                 match self.modals.workflows.repo_managers.active_tab {
-                    RepoManagerTab::Remotes => self.render_remotes_tab(ui, ctx, tr),
-                    RepoManagerTab::Worktrees => self.render_worktrees_tab(ui, ctx, tr),
-                    RepoManagerTab::Submodules => self.render_submodules_tab(ui, ctx, tr),
-                    RepoManagerTab::Reflog => self.render_reflog_tab(ui, ctx, tr),
+                    RepoManagerTab::Remotes => self.render_remotes_tab(ui, vp_ctx, tr),
+                    RepoManagerTab::Worktrees => self.render_worktrees_tab(ui, vp_ctx, tr),
+                    RepoManagerTab::Submodules => self.render_submodules_tab(ui, vp_ctx, tr),
+                    RepoManagerTab::Reflog => self.render_reflog_tab(ui, vp_ctx, tr),
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -59,7 +70,8 @@ impl CleverGitApp {
                         }
                     });
                 });
-            });
+            },
+        );
 
         if close_now || !open {
             self.modals.workflows.repo_managers.open = false;
@@ -76,7 +88,7 @@ impl CleverGitApp {
         egui::ScrollArea::vertical()
             .id_salt("mgr_remotes_scroll")
             .max_height(150.0)
-            .auto_shrink([false, false])
+            .auto_shrink([false, true])
             .show_rows(ui, 24.0, remotes.len(), |ui, range| {
                 for idx in range {
                     let r = &remotes[idx];
@@ -210,7 +222,7 @@ impl CleverGitApp {
         egui::ScrollArea::vertical()
             .id_salt("mgr_worktrees_scroll")
             .max_height(190.0)
-            .auto_shrink([false, false])
+            .auto_shrink([false, true])
             .show_rows(ui, 26.0, worktrees.len(), |ui, range| {
                 for idx in range {
                     let wt = &worktrees[idx];
@@ -325,7 +337,7 @@ impl CleverGitApp {
             egui::ScrollArea::vertical()
                 .id_salt("mgr_submodules_scroll")
                 .max_height(260.0)
-                .auto_shrink([false, false])
+                .auto_shrink([false, true])
                 .show_rows(ui, 26.0, submodules.len(), |ui, range| {
                     for idx in range {
                         let sub = &submodules[idx];
@@ -424,7 +436,7 @@ impl CleverGitApp {
         egui::ScrollArea::vertical()
             .id_salt("mgr_reflog_scroll")
             .max_height(240.0)
-            .auto_shrink([false, false])
+            .auto_shrink([false, true])
             .show_rows(ui, 22.0, filtered.len(), |ui, range| {
                 for r_i in range {
                     let (orig_idx, entry) = &filtered[r_i];

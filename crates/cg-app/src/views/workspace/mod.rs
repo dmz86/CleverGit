@@ -1,6 +1,8 @@
 pub(crate) mod changes_dock;
 pub(crate) mod changes_unified;
 pub(crate) mod commit_dock;
+pub(crate) mod commit_ergonomics;
+pub(crate) mod files_actions;
 pub(crate) mod files_dock;
 pub(crate) mod journal_dock;
 pub(crate) mod parity_extras;

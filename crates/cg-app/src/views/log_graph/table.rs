@@ -16,69 +16,70 @@ use crate::worker::{LocalGitOp, MutationPostHint};
 impl CleverGitApp {
     fn prepare_log_overlaps_and_visible_indices(&mut self) -> (Vec<usize>, bool) {
         let snap_gen = self.caches.snapshot_generation;
+        let is_filtered = self.parity.log_filtered_commits.is_some();
+        let filter_gen = if is_filtered {
+            snap_gen.wrapping_add(self.parity.log_query.filtered_generation.wrapping_mul(1_000_003))
+        } else {
+            snap_gen
+        };
+        let active_commits = self
+            .parity
+            .log_filtered_commits
+            .as_deref()
+            .unwrap_or(&self.snapshot.commits);
+
         self.caches.log_filter.ensure_updated(
-            &self.snapshot.commits,
+            active_commits,
             &self.selection.log_search_query,
-            snap_gen,
+            filter_gen,
         );
 
         if self.parity.show_overlap_column
-            && (self.parity.last_overlap_snapshot_gen != snap_gen
+            && (self.parity.last_overlap_snapshot_gen != filter_gen
                 || self.parity.last_overlap_anchor != self.selection.selected_commit_oid)
         {
-            let oids: Vec<String> = self
-                .snapshot
-                .commits
-                .iter()
-                .map(|c| c.oid.clone())
-                .collect();
+            let oids: Vec<String> = active_commits.iter().map(|c| c.oid.clone()).collect();
             self.parity.commit_overlaps = cg_graph::compute_commit_overlaps(
                 &oids,
                 &self.snapshot.commit_touched_files,
                 self.selection.selected_commit_oid.as_deref(),
             );
-            self.parity.last_overlap_snapshot_gen = snap_gen;
+            self.parity.last_overlap_snapshot_gen = filter_gen;
             self.parity.last_overlap_anchor = self.selection.selected_commit_oid.clone();
         }
 
         let author_q = self.parity.log_author_filter.trim().to_ascii_lowercase();
         let path_q = self.parity.log_path_filter.trim().to_ascii_lowercase();
-        let allowed_branch_oids: Option<std::collections::HashSet<&str>> = self
-            .parity
-            .log_filtered_commits
-            .as_ref()
-            .map(|list| list.iter().map(|c| c.oid.as_str()).collect());
-        let visible_indices: Vec<usize> = self
-            .caches
-            .log_filter
-            .filtered_commit_indices
-            .iter()
-            .copied()
-            .filter(|&ci| {
-                let c = &self.snapshot.commits[ci];
-                if let Some(ref allowed) = allowed_branch_oids
-                    && !allowed.contains(c.oid.as_str())
-                {
-                    return false;
-                }
-                if !author_q.is_empty()
-                    && !c.author_name.to_ascii_lowercase().contains(&author_q)
-                    && !c.author_email.to_ascii_lowercase().contains(&author_q)
-                {
-                    return false;
-                }
-                if !path_q.is_empty() {
-                    let touched = self.snapshot.commit_touched_files.get(&c.oid);
-                    if !touched.is_some_and(|files| {
-                        files.iter().any(|f| f.to_ascii_lowercase().contains(&path_q))
-                    }) {
+        let visible_indices: Vec<usize> = if is_filtered {
+            self.caches.log_filter.filtered_commit_indices.clone()
+        } else {
+            self.caches
+                .log_filter
+                .filtered_commit_indices
+                .iter()
+                .copied()
+                .filter(|&ci| {
+                    let c = &self.snapshot.commits[ci];
+                    if !author_q.is_empty()
+                        && !c.author_name.to_ascii_lowercase().contains(&author_q)
+                        && !c.author_email.to_ascii_lowercase().contains(&author_q)
+                    {
                         return false;
                     }
-                }
-                true
-            })
-            .collect();
+                    if !path_q.is_empty() {
+                        let touched = self.snapshot.commit_touched_files.get(&c.oid);
+                        if !touched.is_some_and(|files| {
+                            files.iter().any(|f| f.to_ascii_lowercase().contains(&path_q))
+                        }) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .collect()
+        };
         let has_wt_row = (self.snapshot.modified_count() > 0 || self.snapshot.staged_count() > 0)
+            && !is_filtered
             && self.selection.log_search_query.trim().is_empty()
             && author_q.is_empty()
             && path_q.is_empty();
@@ -89,11 +90,20 @@ impl CleverGitApp {
     pub(crate) fn render_commit_graph_table(&mut self, ui: &mut egui::Ui, max_height: f32) {
         let ctx = ui.ctx().clone();
         let (visible_indices, has_wt_row) = self.prepare_log_overlaps_and_visible_indices();
-        self.handle_commit_graph_keyboard_nav(&ctx);
+        self.handle_commit_graph_keyboard_nav(&ctx, &visible_indices);
 
         let lane_width = 16.0f32;
+        let active_max_lanes = if self.parity.log_filtered_commits.is_some() {
+            self.parity
+                .log_query
+                .filtered_layout
+                .as_ref()
+                .map_or(self.graph_layout.max_lanes, |l| l.max_lanes)
+        } else {
+            self.graph_layout.max_lanes
+        };
         let graph_col_width =
-            ((self.graph_layout.max_lanes.max(2) as f32) * lane_width + 24.0).clamp(64.0, 220.0);
+            ((active_max_lanes.max(2) as f32) * lane_width + 24.0).clamp(64.0, 220.0);
         let row_height = 26.0f32;
         let is_std = self.config.active_perspective == WindowPerspective::Standard;
         let total_rows = usize::from(has_wt_row) + visible_indices.len();
@@ -114,25 +124,32 @@ impl CleverGitApp {
                     if is_std {
                         self.render_std_commit_graph_header(ui, w);
                     }
-                    let scroll_h = if is_std { (max_height - 28.0).max(40.0) } else { max_height };
+                    let header_h = if is_std { 28.0 } else { 0.0 };
+                    let footer_h = 28.0;
+                    let scroll_h = (max_height - header_h - footer_h).max(40.0);
                     let mut scroll_area = egui::ScrollArea::vertical()
                         .id_salt(("dag_graph_scroll", self.config.active_repo_path.as_ref()))
                         .max_height(scroll_h)
                         .auto_shrink([false, false]);
                     if self.selection.log_scroll_to_selected
                         && let Some(sel_oid) = self.selection.selected_commit_oid.as_deref()
-                        && let Some(vis_idx) = self
-                            .caches
-                            .log_filter
-                            .filtered_commit_indices
-                            .iter()
-                            .position(|&ci| self.snapshot.commits[ci].oid == sel_oid)
                     {
-                        let r_idx = usize::from(has_wt_row) + vis_idx;
-                        let target_y = ((r_idx as f32) * row_height - scroll_h * 0.35).max(0.0);
-                        scroll_area = scroll_area.vertical_scroll_offset(target_y);
-                        self.selection.log_scroll_to_selected = false;
-                        self.selection.selected_commit_from_deepgit = false;
+                        let active_commits = self
+                            .parity
+                            .log_filtered_commits
+                            .as_deref()
+                            .unwrap_or(&self.snapshot.commits);
+                        if let Some(vis_idx) = visible_indices
+                            .iter()
+                            .position(|&ci| active_commits.get(ci).is_some_and(|c| c.oid == sel_oid))
+                        {
+                            let r_idx = usize::from(has_wt_row) + vis_idx;
+                            let target_y =
+                                ((r_idx as f32) * row_height - scroll_h * 0.35).max(0.0);
+                            scroll_area = scroll_area.vertical_scroll_offset(target_y);
+                            self.selection.log_scroll_to_selected = false;
+                            self.selection.selected_commit_from_deepgit = false;
+                        }
                     }
                     scroll_area.show_rows(ui, row_height, total_rows, |ui, row_range| {
                         for r_idx in row_range {
@@ -146,7 +163,12 @@ impl CleverGitApp {
                                 continue;
                             }
                             let idx = visible_indices[r_idx - usize::from(has_wt_row)];
-                            let commit = self.snapshot.commits[idx].clone();
+                            let commit = self
+                                .parity
+                                .log_filtered_commits
+                                .as_deref()
+                                .unwrap_or(&self.snapshot.commits)[idx]
+                                .clone();
                             if self.render_commit_graph_row(
                                 ui,
                                 &commit,
@@ -159,6 +181,7 @@ impl CleverGitApp {
                             }
                         }
                     });
+                    self.render_log_pagination_bar(ui, &ctx);
                 });
             });
 
@@ -177,7 +200,7 @@ impl CleverGitApp {
         }
     }
 
-    fn handle_commit_graph_keyboard_nav(&mut self, ctx: &egui::Context) {
+    fn handle_commit_graph_keyboard_nav(&mut self, ctx: &egui::Context, visible_indices: &[usize]) {
         if !self.selection.commit_graph_focused
             || ctx.wants_keyboard_input()
             || (self.config.active_perspective == WindowPerspective::Standard
@@ -185,8 +208,12 @@ impl CleverGitApp {
         {
             return;
         }
-        let filtered = &self.caches.log_filter.filtered_commit_indices;
-        if filtered.is_empty() {
+        let active_commits = self
+            .parity
+            .log_filtered_commits
+            .as_deref()
+            .unwrap_or(&self.snapshot.commits);
+        if visible_indices.is_empty() {
             return;
         }
         let (up, down, enter) = ctx.input(|i| {
@@ -202,19 +229,21 @@ impl CleverGitApp {
                 .selected_commit_oid
                 .as_deref()
                 .and_then(|oid| {
-                    filtered
+                    visible_indices
                         .iter()
-                        .position(|&ci| self.snapshot.commits[ci].oid == oid)
+                        .position(|&ci| active_commits.get(ci).is_some_and(|c| c.oid == oid))
                 })
                 .unwrap_or(0);
             let next_vis = if down {
-                (cur_vis + 1).min(filtered.len() - 1)
+                (cur_vis + 1).min(visible_indices.len() - 1)
             } else {
                 cur_vis.saturating_sub(1)
             };
-            let oid = self.snapshot.commits[filtered[next_vis]].oid.clone();
-            self.selection.log_scroll_to_selected = true;
-            self.request_select_commit(ctx, &oid);
+            if let Some(commit) = active_commits.get(visible_indices[next_vis]) {
+                let oid = commit.oid.clone();
+                self.selection.log_scroll_to_selected = true;
+                self.request_select_commit(ctx, &oid);
+            }
         } else if enter && self.config.active_perspective == WindowPerspective::Standard {
             self.config.active_perspective = WindowPerspective::LogGraph;
             self.mark_config_dirty(ctx);
@@ -359,7 +388,16 @@ impl CleverGitApp {
             );
         }
 
-        if let Some(graph_row) = self.graph_layout.rows.get(idx) {
+        let graph_row_opt = if self.parity.log_filtered_commits.is_some() {
+            self.parity
+                .log_query
+                .filtered_layout
+                .as_ref()
+                .and_then(|l| l.rows.get(idx))
+        } else {
+            self.graph_layout.rows.get(idx)
+        };
+        if let Some(graph_row) = graph_row_opt {
             paint_dag_row_with_palette(&self.palette, ui, rect, graph_row, commit, lane_width);
         }
 
@@ -410,7 +448,7 @@ impl CleverGitApp {
             cursor_x += ov_w;
         }
 
-        cursor_x = self.render_commit_ref_badges(ui, &commit.refs, cursor_x, cy);
+        cursor_x = self.render_commit_ref_badges(ui, &commit.refs, idx, rect, cursor_x, cy);
 
         let meta = format!("{}  •  {}", commit.author_name, commit.formatted_timestamp());
         let meta_font = FontId::new(11.0, FontFamily::Proportional);
@@ -447,11 +485,32 @@ impl CleverGitApp {
         &self,
         ui: &egui::Ui,
         refs: &[CommitRefBadge],
+        row_idx: usize,
+        row_rect: Rect,
         mut cursor_x: f32,
         cy: f32,
     ) -> f32 {
+        if refs.is_empty() {
+            return cursor_x;
+        }
         let badge_font = FontId::new(10.5, FontFamily::Monospace);
-        for badge in refs {
+        let avail_after_graph = (row_rect.right() - cursor_x - 110.0).max(52.0);
+        let budget_w = (row_rect.width() * 0.42).max(140.0).min(avail_after_graph);
+        let start_x = cursor_x;
+        let max_badges = 3usize;
+        let mut shown = 0usize;
+
+        for (b_idx, badge) in refs.iter().enumerate() {
+            if shown >= max_badges {
+                break;
+            }
+            let has_more_after = b_idx + 1 < refs.len();
+            let more_reserve = if has_more_after { 34.0 } else { 0.0 };
+            let used_w = cursor_x - start_x;
+            let rem_budget = budget_w - used_w - more_reserve;
+            if shown > 0 && rem_budget < 36.0 {
+                break;
+            }
             let badge_color = match badge.kind {
                 RefBadgeKind::HeadBranch => to_color32(self.palette.wt_index_unmodified),
                 RefBadgeKind::LocalBranch => to_color32(self.palette.accent),
@@ -459,18 +518,83 @@ impl CleverGitApp {
                 RefBadgeKind::Tag => to_color32(self.palette.wt_index_modified),
                 RefBadgeKind::Stash => to_color32(self.palette.lane_color(12)),
             };
-            let pill_w = (measure_text_width(ui, badge_font.clone(), &badge.name) + 12.0).max(32.0);
-            let pill_rect = Rect::from_min_size(Pos2::new(cursor_x, cy - 8.0), Vec2::new(pill_w, 16.0));
-            ui.painter().rect_filled(pill_rect, CornerRadius::same(3), badge_color.gamma_multiply(0.18));
-            ui.painter().rect_stroke(pill_rect, CornerRadius::same(3), Stroke::new(1.0, badge_color), StrokeKind::Inside);
+            let max_txt_w = (rem_budget - 12.0).max(24.0);
+            let disp_name = truncate_text_to_width(ui, &badge.name, &badge_font, max_txt_w);
+            let pill_w = (measure_text_width(ui, badge_font.clone(), &disp_name) + 12.0).max(32.0);
+            if shown > 0 && used_w + pill_w + more_reserve > budget_w {
+                break;
+            }
+            let pill_rect =
+                Rect::from_min_size(Pos2::new(cursor_x, cy - 8.0), Vec2::new(pill_w, 16.0));
+            ui.painter().rect_filled(
+                pill_rect,
+                CornerRadius::same(3),
+                badge_color.gamma_multiply(0.18),
+            );
+            ui.painter().rect_stroke(
+                pill_rect,
+                CornerRadius::same(3),
+                Stroke::new(1.0, badge_color),
+                StrokeKind::Inside,
+            );
             ui.painter().text(
                 pill_rect.center(),
                 egui::Align2::CENTER_CENTER,
-                &badge.name,
+                &disp_name,
                 badge_font.clone(),
                 badge_color,
             );
+            if disp_name != badge.name && ui.rect_contains_pointer(pill_rect) {
+                egui::show_tooltip_text(
+                    ui.ctx(),
+                    ui.layer_id(),
+                    ui.id().with(("ref_badge_tip", row_idx, b_idx)),
+                    &badge.name,
+                );
+            }
             cursor_x += pill_w + 5.0;
+            shown += 1;
+        }
+
+        if shown < refs.len() {
+            let overflow = refs.len() - shown;
+            let more_lbl = format!("+{overflow}");
+            let more_col = to_color32(self.palette.text_muted);
+            let more_w = (measure_text_width(ui, badge_font.clone(), &more_lbl) + 10.0).max(26.0);
+            let more_rect =
+                Rect::from_min_size(Pos2::new(cursor_x, cy - 8.0), Vec2::new(more_w, 16.0));
+            ui.painter().rect_filled(
+                more_rect,
+                CornerRadius::same(3),
+                to_color32(self.palette.bg_elevated),
+            );
+            ui.painter().rect_stroke(
+                more_rect,
+                CornerRadius::same(3),
+                Stroke::new(1.0, more_col.gamma_multiply(0.6)),
+                StrokeKind::Inside,
+            );
+            ui.painter().text(
+                more_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                &more_lbl,
+                badge_font,
+                more_col,
+            );
+            if ui.rect_contains_pointer(more_rect) {
+                let all_refs = refs
+                    .iter()
+                    .map(|r| r.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                egui::show_tooltip_text(
+                    ui.ctx(),
+                    ui.layer_id(),
+                    ui.id().with(("ref_overflow_tip", row_idx)),
+                    all_refs,
+                );
+            }
+            cursor_x += more_w + 5.0;
         }
         cursor_x
     }

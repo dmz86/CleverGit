@@ -12,16 +12,35 @@ impl CleverGitApp {
         } else {
             format!("{} - CleverGit", self.parity.custom_ai_result_title)
         };
+        let open_seq_id = egui::Id::new(("cg_vp_open_seq", "cg_ai_markdown_result_window"));
+        let frame_seq = ctx
+            .data(|d| d.get_temp::<u64>(egui::Id::new("cg_modals_frame_seq")))
+            .unwrap_or(0);
         let viewport_id = egui::ViewportId::from_hash_of("clevergit_ai_markdown_result_window");
         let builder = egui::ViewportBuilder::default()
             .with_title(title.clone())
+            .with_app_id("clevergit")
             .with_inner_size([680.0, 480.0])
             .with_min_inner_size([420.0, 260.0]);
 
         ctx.show_viewport_immediate(viewport_id, builder, |vp_ctx, class| {
-            if vp_ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
+            let close_req = vp_ctx.input(|i| i.viewport().close_requested());
+            let esc_close = !vp_ctx.memory(|m| m.any_popup_open())
+                && vp_ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            if close_req || esc_close {
                 self.parity.custom_ai_result_open = false;
+                vp_ctx.data_mut(|d| d.remove::<u64>(open_seq_id));
                 return;
+            }
+            let prev_seq = vp_ctx.data(|d| d.get_temp::<u64>(open_seq_id));
+            let was_open = if frame_seq > 0 {
+                prev_seq == Some(frame_seq.wrapping_sub(1))
+            } else {
+                prev_seq.is_some()
+            };
+            vp_ctx.data_mut(|d| d.insert_temp(open_seq_id, frame_seq));
+            if !was_open {
+                vp_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
             if class == egui::ViewportClass::Embedded {
                 let mut open = self.parity.custom_ai_result_open;

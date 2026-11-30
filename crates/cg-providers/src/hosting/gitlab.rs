@@ -6,8 +6,9 @@ use crate::http::{
     send_with_auth_fallback,
 };
 use crate::{
-    CiCheckRun, CiCheckStatus, HostingVerifyResult, MergeStrategy, PrChangedFile, PrCommitItem,
-    PullRequestItem, PullRequestState, RemoteIssueItem, RemoteRepositoryItem, ReviewComment,
+    CiCheckRun, CiCheckStatus, HostingVerifyResult, InlineReviewDraft, MergeStrategy,
+    PrChangedFile, PrCommitItem, PrReviewEvent, PullRequestItem, PullRequestState, RemoteIssueItem,
+    RemoteRepositoryItem, ReviewComment,
 };
 
 fn call_gitlab(
@@ -256,6 +257,140 @@ pub(crate) fn close_pull_request(
     Ok(())
 }
 
+fn fetch_mr_diff_refs(
+    base: &str,
+    token: &str,
+    encoded_slug: &str,
+    pr_number: u64,
+) -> Result<(String, String, String)> {
+    let url = format!("{base}/projects/{encoded_slug}/merge_requests/{pr_number}");
+    let json: serde_json::Value = call_gitlab("GET", &url, token, None)?.into_json()?;
+    let diff_refs = json.get("diff_refs").ok_or_else(|| {
+        anyhow::anyhow!("GitLab merge request !{pr_number} is missing diff_refs")
+    })?;
+    let base_sha = diff_refs
+        .get("base_sha")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let start_sha = diff_refs
+        .get("start_sha")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let head_sha = diff_refs
+        .get("head_sha")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if base_sha.is_empty() || start_sha.is_empty() || head_sha.is_empty() {
+        anyhow::bail!(
+            "GitLab merge request !{pr_number} has incomplete diff_refs (base_sha/start_sha/head_sha)"
+        );
+    }
+    Ok((base_sha, start_sha, head_sha))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn post_inline_discussion(
+    base: &str,
+    token: &str,
+    encoded_slug: &str,
+    pr_number: u64,
+    diff_refs: &(String, String, String),
+    file_path: &str,
+    line: usize,
+    side: &str,
+    body_text: &str,
+) -> Result<()> {
+    let url = format!("{base}/projects/{encoded_slug}/merge_requests/{pr_number}/discussions");
+    let clean_path = file_path.trim().trim_start_matches('/');
+    if clean_path.is_empty() {
+        anyhow::bail!("Inline review comment file_path cannot be empty");
+    }
+    let line_num = line.max(1);
+    let (base_sha, start_sha, head_sha) = diff_refs;
+    let mut pos = serde_json::Map::new();
+    pos.insert("position_type".to_string(), serde_json::json!("text"));
+    pos.insert("base_sha".to_string(), serde_json::json!(base_sha));
+    pos.insert("start_sha".to_string(), serde_json::json!(start_sha));
+    pos.insert("head_sha".to_string(), serde_json::json!(head_sha));
+    pos.insert("new_path".to_string(), serde_json::json!(clean_path));
+    pos.insert("old_path".to_string(), serde_json::json!(clean_path));
+    if side.eq_ignore_ascii_case("LEFT") {
+        pos.insert("old_line".to_string(), serde_json::json!(line_num));
+    } else {
+        pos.insert("new_line".to_string(), serde_json::json!(line_num));
+    }
+    let payload = serde_json::json!({
+        "body": body_text,
+        "position": serde_json::Value::Object(pos),
+    });
+    call_gitlab("POST", &url, token, Some(&payload))?;
+    Ok(())
+}
+
+fn parse_gitlab_note(
+    n: &serde_json::Value,
+    disc_id: Option<&str>,
+    root_note_id: Option<u64>,
+) -> ReviewComment {
+    let id = n.get("id").and_then(|v| v.as_u64());
+    let thread_id = disc_id
+        .map(str::to_string)
+        .or_else(|| id.map(|v| v.to_string()));
+    let in_reply_to = root_note_id.filter(|&root| Some(root) != id);
+    let author = n
+        .get("author")
+        .and_then(|a| a.get("username").or_else(|| a.get("name")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("reviewer")
+        .to_string();
+    let pos = n.get("position");
+    let file_path = pos
+        .and_then(|p| p.get("new_path").or_else(|| p.get("old_path")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let new_line = pos.and_then(|p| p.get("new_line")).and_then(|v| v.as_u64());
+    let old_line = pos.and_then(|p| p.get("old_line")).and_then(|v| v.as_u64());
+    let (line, side) = if let Some(nl) = new_line {
+        (nl as usize, Some("RIGHT".to_string()))
+    } else if let Some(ol) = old_line {
+        (ol as usize, Some("LEFT".to_string()))
+    } else if !file_path.is_empty() {
+        (0, Some("RIGHT".to_string()))
+    } else {
+        (0, None)
+    };
+    let body = n
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let created_at = n
+        .get("created_at")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(10)
+        .collect();
+    ReviewComment {
+        id,
+        thread_id,
+        in_reply_to,
+        side,
+        author,
+        file_path,
+        line,
+        body,
+        created_at,
+    }
+}
+
 pub(crate) fn fetch_pr_comments(
     api_base: &str,
     token: &str,
@@ -264,7 +399,7 @@ pub(crate) fn fetch_pr_comments(
 ) -> Result<Vec<ReviewComment>> {
     let encoded_slug = percent_encode(repo_slug.trim_matches('/'));
     let mut next_url = Some(format!(
-        "{}/projects/{}/merge_requests/{pr_number}/notes?per_page=50",
+        "{}/projects/{}/merge_requests/{pr_number}/discussions?per_page=50",
         api_base.trim_end_matches('/'),
         encoded_slug
     ));
@@ -280,46 +415,22 @@ pub(crate) fn fetch_pr_comments(
         });
         let arr: Vec<serde_json::Value> = resp.into_json()?;
         let empty = arr.is_empty();
-        for n in arr {
-            if n.get("system").and_then(|v| v.as_bool()).unwrap_or(false) {
+        for disc in arr {
+            let disc_id = disc.get("id").and_then(|v| v.as_str());
+            let Some(notes) = disc.get("notes").and_then(|v| v.as_array()) else {
                 continue;
+            };
+            let mut root_note_id: Option<u64> = None;
+            for n in notes {
+                if n.get("system").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    continue;
+                }
+                let comment = parse_gitlab_note(n, disc_id, root_note_id);
+                if root_note_id.is_none() {
+                    root_note_id = comment.id;
+                }
+                out.push(comment);
             }
-            let author = n
-                .get("author")
-                .and_then(|a| a.get("username").or_else(|| a.get("name")))
-                .and_then(|v| v.as_str())
-                .unwrap_or("reviewer")
-                .to_string();
-            let file_path = n
-                .get("position")
-                .and_then(|p| p.get("new_path"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let line = n
-                .get("position")
-                .and_then(|p| p.get("new_line"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize;
-            let body = n
-                .get("body")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let created_at = n
-                .get("created_at")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .chars()
-                .take(10)
-                .collect();
-            out.push(ReviewComment {
-                author,
-                file_path,
-                line,
-                body,
-                created_at,
-            });
         }
         if empty {
             break;
@@ -338,20 +449,145 @@ pub(crate) fn add_pr_comment(
     line: usize,
     body_text: &str,
 ) -> Result<()> {
+    let base = api_base.trim_end_matches('/');
     let encoded_slug = percent_encode(repo_slug.trim_matches('/'));
-    let url = format!(
-        "{}/projects/{}/merge_requests/{pr_number}/notes",
-        api_base.trim_end_matches('/'),
-        encoded_slug
-    );
-    let formatted_body = if file_path.trim().is_empty() {
-        body_text.to_string()
-    } else {
-        format!("[{}:{}] {}", file_path.trim(), line.max(1), body_text)
-    };
-    let payload = serde_json::json!({ "body": formatted_body });
-    call_gitlab("POST", &url, token, Some(&payload))?;
+    if file_path.trim().is_empty() {
+        let url = format!("{base}/projects/{encoded_slug}/merge_requests/{pr_number}/notes");
+        let payload = serde_json::json!({ "body": body_text });
+        call_gitlab("POST", &url, token, Some(&payload))?;
+        return Ok(());
+    }
+    if file_path.trim().trim_start_matches('/').is_empty() {
+        anyhow::bail!("Inline review comment file_path cannot be empty");
+    }
+
+    let diff_refs = fetch_mr_diff_refs(base, token, &encoded_slug, pr_number)?;
+    post_inline_discussion(
+        base,
+        token,
+        &encoded_slug,
+        pr_number,
+        &diff_refs,
+        file_path,
+        line,
+        "RIGHT",
+        body_text,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn submit_pr_review(
+    api_base: &str,
+    token: &str,
+    repo_slug: &str,
+    pr_number: u64,
+    event: PrReviewEvent,
+    body_text: &str,
+    inline_comments: &[InlineReviewDraft],
+) -> Result<()> {
+    let base = api_base.trim_end_matches('/');
+    let encoded_slug = percent_encode(repo_slug.trim_matches('/'));
+    if !inline_comments.is_empty() {
+        let diff_refs = fetch_mr_diff_refs(base, token, &encoded_slug, pr_number)?;
+        for draft in inline_comments {
+            post_inline_discussion(
+                base,
+                token,
+                &encoded_slug,
+                pr_number,
+                &diff_refs,
+                &draft.file_path,
+                draft.line,
+                &draft.side,
+                &draft.body,
+            )?;
+        }
+    }
+
+    if !body_text.trim().is_empty() {
+        let note_body = match event {
+            PrReviewEvent::RequestChanges => format!("Changes requested: {}", body_text.trim()),
+            _ => body_text.trim().to_string(),
+        };
+        add_pr_comment(api_base, token, repo_slug, pr_number, "", 0, &note_body)?;
+    } else if event == PrReviewEvent::RequestChanges && inline_comments.is_empty() {
+        add_pr_comment(
+            api_base,
+            token,
+            repo_slug,
+            pr_number,
+            "",
+            0,
+            "Changes requested via CleverGit",
+        )?;
+    }
+
+    match event {
+        PrReviewEvent::Approve => approve_pull_request(api_base, token, repo_slug, pr_number)?,
+        PrReviewEvent::RequestChanges => {
+            let unapprove_url =
+                format!("{base}/projects/{encoded_slug}/merge_requests/{pr_number}/unapprove");
+            let _ = call_gitlab("POST", &unapprove_url, token, Some(&serde_json::json!({})));
+        }
+        PrReviewEvent::Comment => {}
+    }
     Ok(())
+}
+
+pub(crate) fn reply_to_pr_comment(
+    api_base: &str,
+    token: &str,
+    repo_slug: &str,
+    pr_number: u64,
+    thread_or_comment_id: &str,
+    body_text: &str,
+) -> Result<ReviewComment> {
+    let cid = thread_or_comment_id.trim();
+    if cid.is_empty()
+        || cid == "."
+        || cid == ".."
+        || !cid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        anyhow::bail!("Invalid GitLab discussion ID '{}'", cid);
+    }
+    let base = api_base.trim_end_matches('/');
+    let encoded_slug = percent_encode(repo_slug.trim_matches('/'));
+    let encoded_disc = percent_encode(cid);
+    let url = format!(
+        "{base}/projects/{encoded_slug}/merge_requests/{pr_number}/discussions/{encoded_disc}/notes"
+    );
+    let payload = serde_json::json!({ "body": body_text });
+    let json: serde_json::Value = call_gitlab("POST", &url, token, Some(&payload))?.into_json()?;
+    Ok(parse_gitlab_note(&json, Some(cid), None))
+}
+
+pub(crate) fn update_pull_request(
+    api_base: &str,
+    token: &str,
+    repo_slug: &str,
+    pr_number: u64,
+    title: Option<&str>,
+    body: Option<&str>,
+    target_branch: Option<&str>,
+) -> Result<PullRequestItem> {
+    let base = api_base.trim_end_matches('/');
+    let encoded_slug = percent_encode(repo_slug.trim_matches('/'));
+    let url = format!("{base}/projects/{encoded_slug}/merge_requests/{pr_number}");
+    let mut map = serde_json::Map::new();
+    if let Some(t) = title {
+        map.insert("title".to_string(), serde_json::json!(t.trim()));
+    }
+    if let Some(b) = body {
+        map.insert("description".to_string(), serde_json::json!(b));
+    }
+    if let Some(tb) = target_branch {
+        map.insert("target_branch".to_string(), serde_json::json!(tb.trim()));
+    }
+    let json: serde_json::Value =
+        call_gitlab("PUT", &url, token, Some(&serde_json::Value::Object(map)))?.into_json()?;
+    Ok(parse_mr_item(&json))
 }
 
 pub(crate) fn fetch_pr_commits(

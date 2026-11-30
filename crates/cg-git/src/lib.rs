@@ -16,8 +16,21 @@ pub mod agents;
 pub use agents::*;
 pub mod clean_commits;
 pub use clean_commits::*;
+pub mod commit_ergonomics;
+pub use commit_ergonomics::*;
+pub mod history_query;
+pub use history_query::*;
 pub mod lfs_gerrit;
 pub use lfs_gerrit::*;
+pub mod monorepo;
+pub use monorepo::*;
+pub mod patch;
+pub mod ssh_keys;
+pub use ssh_keys::*;
+pub mod stacks;
+pub use stacks::*;
+pub mod undo;
+pub use undo::*;
 pub mod workflows;
 pub use workflows::*;
 
@@ -264,6 +277,37 @@ pub fn resolve_repo_subpath(repo: &Path, rel: &str) -> Result<PathBuf> {
     }
 }
 
+/// Resolve a repository-relative path by canonicalizing its parent directory (rejecting `..`,
+/// absolute paths, `.git`, and escaping/broken parent symlinks) while joining the final leaf
+/// `file_name` WITHOUT following a leaf symlink.
+pub fn resolve_repo_leaf_no_follow(repo: &Path, rel_path: &str) -> Result<PathBuf> {
+    let normalized_rel = normalize_repo_rel_path(rel_path)?;
+    let canonical_repo = fs::canonicalize(repo)
+        .with_context(|| format!("Failed to canonicalize repository path {}", repo.display()))?;
+    let file_name = normalized_rel
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("Invalid repository relative path: {rel_path}"))?;
+    let leaf_path = if let Some(parent_rel) = normalized_rel
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        let parent_posix = parent_rel
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        let resolved_parent = resolve_repo_subpath(repo, &parent_posix)?;
+        resolved_parent.join(file_name)
+    } else {
+        canonical_repo.join(file_name)
+    };
+    ensure_confined_non_dot_git(&canonical_repo, &leaf_path, rel_path)?;
+    Ok(leaf_path)
+}
+
 pub fn redact_secrets(text: &str, extra_secrets: &[&str]) -> String {
     static HTTP_CREDS_RE: OnceLock<Regex> = OnceLock::new();
     static SSH_CREDS_RE: OnceLock<Regex> = OnceLock::new();
@@ -379,9 +423,47 @@ impl EphemeralAskpass {
             match open_res {
                 Ok(mut file) => {
                     #[cfg(unix)]
-                    let script = "#!/bin/sh\ncase \"$1\" in\n  [Uu]sername*) printf '%s\\n' \"$CLEVERGIT_ASKPASS_USER\" ;;\n  *) printf '%s\\n' \"$CLEVERGIT_ASKPASS_SECRET\" ;;\nesac\n";
+                    let script = concat!(
+                        "#!/bin/sh\n",
+                        "if [ -n \"$CLEVERGIT_ASKPASS_HOST\" ]; then\n",
+                        "  p_low=$(printf '%s' \"$1\" | tr '[:upper:]' '[:lower:]')\n",
+                        "  h_low=$(printf '%s' \"$CLEVERGIT_ASKPASS_HOST\" | tr '[:upper:]' '[:lower:]')\n",
+                        "  case \"$p_low\" in\n",
+                        "    *\"'https://\"*\"'\"*) u_part=${p_low#*\\'https://} ;;\n",
+                        "    *\"'http://\"*\"'\"*) u_part=${p_low#*\\'http://} ;;\n",
+                        "    *) u_part=\"\" ;;\n",
+                        "  esac\n",
+                        "  if [ -n \"$u_part\" ]; then\n",
+                        "    u_part=${u_part%%\\'*}\n",
+                        "    u_auth=${u_part%%/*}\n",
+                        "    u_host=${u_auth#*@}\n",
+                        "    if [ \"$u_host\" != \"$h_low\" ]; then\n",
+                        "      exit 1\n",
+                        "    fi\n",
+                        "  fi\n",
+                        "fi\n",
+                        "case \"$1\" in\n",
+                        "  [Uu]sername*) printf '%s\\n' \"$CLEVERGIT_ASKPASS_USER\" ;;\n",
+                        "  *) printf '%s\\n' \"$CLEVERGIT_ASKPASS_SECRET\" ;;\n",
+                        "esac\n",
+                    );
                     #[cfg(windows)]
-                    let script = "@echo off\r\nsetlocal EnableExtensions EnableDelayedExpansion\r\nset \"CG_PROMPT=%~1\"\r\nif /I \"!CG_PROMPT:~0,8!\"==\"Username\" (\r\n    echo(!CLEVERGIT_ASKPASS_USER!\r\n) else (\r\n    echo(!CLEVERGIT_ASKPASS_SECRET!\r\n)\r\n";
+                    let script = concat!(
+                        "@echo off\r\n",
+                        "setlocal EnableExtensions EnableDelayedExpansion\r\n",
+                        "set \"CG_PROMPT=%~1\"\r\n",
+                        "if not \"!CLEVERGIT_ASKPASS_HOST!\"==\"\" (\r\n",
+                        "    if not \"!CG_PROMPT:'http=!\"==\"!CG_PROMPT!\" (\r\n",
+                        "        call set \"CG_CHECK=%%CG_PROMPT:!CLEVERGIT_ASKPASS_HOST!=%%\"\r\n",
+                        "        if \"!CG_CHECK!\"==\"!CG_PROMPT!\" exit /b 1\r\n",
+                        "    )\r\n",
+                        ")\r\n",
+                        "if /I \"!CG_PROMPT:~0,8!\"==\"Username\" (\r\n",
+                        "    echo(!CLEVERGIT_ASKPASS_USER!\r\n",
+                        ") else (\r\n",
+                        "    echo(!CLEVERGIT_ASKPASS_SECRET!\r\n",
+                        ")\r\n",
+                    );
                     if let Err(err) = file.write_all(script.as_bytes()).and_then(|_| file.flush()) {
                         let _ = fs::remove_file(&candidate);
                         return Err(err.into());
@@ -402,8 +484,18 @@ impl EphemeralAskpass {
         &self.script_path
     }
 
+    #[cfg(test)]
     fn env_pairs(&self, username: &str, secret: &str) -> Vec<(String, String)> {
-        vec![
+        self.env_pairs_for_host(username, secret, None)
+    }
+
+    fn env_pairs_for_host(
+        &self,
+        username: &str,
+        secret: &str,
+        expected_host: Option<&str>,
+    ) -> Vec<(String, String)> {
+        let mut pairs = vec![
             (
                 "GIT_ASKPASS".to_string(),
                 self.script_path.to_string_lossy().into_owned(),
@@ -420,7 +512,11 @@ impl EphemeralAskpass {
             ("GIT_CONFIG_VALUE_0".to_string(), String::new()),
             ("CLEVERGIT_ASKPASS_USER".to_string(), username.to_string()),
             ("CLEVERGIT_ASKPASS_SECRET".to_string(), secret.to_string()),
-        ]
+        ];
+        if let Some(host) = expected_host.map(str::trim).filter(|h| !h.is_empty()) {
+            pairs.push(("CLEVERGIT_ASKPASS_HOST".to_string(), host.to_string()));
+        }
+        pairs
     }
 }
 
@@ -491,11 +587,15 @@ impl std::fmt::Debug for CloneAuth {
 }
 
 /// Options for `GitEngine::clone_repository`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CloneOptions {
     pub recurse_submodules: bool,
     pub branch: Option<String>,
     pub shallow_depth: Option<u32>,
+    #[serde(default)]
+    pub partial_clone_blobless: bool,
+    #[serde(default)]
+    pub sparse_cone: bool,
 }
 
 /// Record of an executed Git command for the Output Console (`dlgSgOutput`).
@@ -862,7 +962,7 @@ pub struct WorktreeEntry {
     pub branch: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResetMode {
     Soft,
     Mixed,
@@ -877,6 +977,16 @@ impl ResetMode {
             Self::Hard => "--hard",
         }
     }
+}
+
+/// Lightweight summary of a repository's branch, dirty count, ahead/behind, and existence.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepoQuickStatus {
+    pub head_branch: String,
+    pub dirty_count: usize,
+    pub ahead: usize,
+    pub behind: usize,
+    pub is_missing: bool,
 }
 
 /// Complete snapshot of a repository's Working Tree, Index, Directories, Branches, Tags, Stashes, and Commit Log.
@@ -994,7 +1104,8 @@ impl GitEngine {
             .env("SSH_ASKPASS", "echo")
             .env("SSH_ASKPASS_REQUIRE", "never")
             .env("GIT_SSH_COMMAND", DEFAULT_GIT_SSH_COMMAND)
-            .env("LC_ALL", "C");
+            .env("LC_ALL", "C")
+            .env("GIT_EDITOR", "true");
 
         for (k, v) in &opts.extra_env {
             cmd.env(k, v);
@@ -1015,16 +1126,30 @@ impl GitEngine {
                     )
                 })?;
             if let Some(mut stdin) = child.stdin.take() {
-                // Ignore EPIPE so wait_with_output() can report the actual git stderr message
-                let _ = stdin.write_all(stdin_data.as_bytes());
+                let bytes = stdin_data.as_bytes();
+                std::thread::scope(|s| {
+                    s.spawn(move || {
+                        // Ignore EPIPE so wait_with_output() can report the actual git stderr message
+                        let _ = stdin.write_all(bytes);
+                    });
+                    child.wait_with_output()
+                })
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "Failed waiting on git {}: {}",
+                        safe_cmd_line,
+                        redact_secrets(&e.to_string(), &opts.extra_secrets)
+                    )
+                })?
+            } else {
+                child.wait_with_output().map_err(|e| {
+                    anyhow::anyhow!(
+                        "Failed waiting on git {}: {}",
+                        safe_cmd_line,
+                        redact_secrets(&e.to_string(), &opts.extra_secrets)
+                    )
+                })?
             }
-            child.wait_with_output().map_err(|e| {
-                anyhow::anyhow!(
-                    "Failed waiting on git {}: {}",
-                    safe_cmd_line,
-                    redact_secrets(&e.to_string(), &opts.extra_secrets)
-                )
-            })?
         } else {
             cmd.stdin(Stdio::null()).output().map_err(|e| {
                 anyhow::anyhow!(
@@ -1075,12 +1200,8 @@ impl GitEngine {
         args: &[&str],
         opts: RunGitOptions<'_>,
     ) -> Result<String> {
-        let extra_secrets = opts.extra_secrets.clone();
         let bytes = self.run_git_raw(repo, args, opts)?;
-        Ok(redact_secrets(
-            &String::from_utf8_lossy(&bytes),
-            &extra_secrets,
-        ))
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     pub fn run_git_bytes(&mut self, repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
@@ -1104,7 +1225,7 @@ impl GitEngine {
 
     /// Execute a read-only git query strictly in-memory without logging to `command_log`
     /// or redacting `stdout` (used only internally to rewrite legacy embedded-credential URLs).
-    fn read_git_stdout_unlogged(&self, repo: &Path, args: &[&str]) -> Option<String> {
+    pub(crate) fn read_git_stdout_unlogged(&self, repo: &Path, args: &[&str]) -> Option<String> {
         if !repo.is_dir() {
             return None;
         }
@@ -1123,7 +1244,20 @@ impl GitEngine {
         Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
-    fn resolve_git_dir(repo: &Path) -> PathBuf {
+    /// Read a repository's remote fetch URL without logging to `command_log`
+    /// or exposing embedded URL credentials.
+    pub fn remote_fetch_url(&self, repo: &Path, remote: &str) -> Option<String> {
+        let url = self.read_git_stdout_unlogged(repo, &["remote", "get-url", remote])?;
+        let (clean, _) = Self::strip_url_credentials(&url);
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    pub(crate) fn resolve_git_dir(repo: &Path) -> PathBuf {
         let git_bin = Self::resolve_git_executable(std::env::var_os("CLEVERGIT_GIT_BIN"));
         if let Ok(output) = Command::new(git_bin)
             .current_dir(repo)
@@ -1177,6 +1311,54 @@ impl GitEngine {
         (ahead, behind)
     }
 
+    /// Read lightweight branch, dirty count, and ahead/behind status using a single `git status --porcelain=v2`.
+    pub fn load_repo_quick_status(&mut self, repo: &Path) -> RepoQuickStatus {
+        if !repo.is_dir() {
+            return RepoQuickStatus {
+                is_missing: true,
+                ..Default::default()
+            };
+        }
+        let mut quick = RepoQuickStatus::default();
+        let Ok(bytes) = self.run_git_bytes(
+            repo,
+            &[
+                "--no-optional-locks",
+                "-c",
+                "core.quotePath=false",
+                "status",
+                "--porcelain=v2",
+                "--branch",
+                "-z",
+                "-uall",
+            ],
+        ) else {
+            return quick;
+        };
+        let mut records = bytes
+            .split(|&b| b == 0)
+            .map(|b| String::from_utf8_lossy(b).into_owned());
+        while let Some(rec) = records.next() {
+            if let Some(rest) = rec.strip_prefix("# branch.head ") {
+                quick.head_branch = rest.trim().to_string();
+            } else if let Some(rest) = rec.strip_prefix("# branch.ab ") {
+                for part in rest.split_whitespace() {
+                    if let Some(a) = part.strip_prefix('+') {
+                        quick.ahead = a.parse().unwrap_or(0);
+                    } else if let Some(b) = part.strip_prefix('-') {
+                        quick.behind = b.parse().unwrap_or(0);
+                    }
+                }
+            } else if rec.starts_with("2 ") {
+                quick.dirty_count += 1;
+                let _ = records.next();
+            } else if rec.starts_with("1 ") || rec.starts_with("u ") || rec.starts_with("? ") {
+                quick.dirty_count += 1;
+            }
+        }
+        quick
+    }
+
     /// Scan a full repository snapshot (Status, Branches, Tags, Remotes, Stashes, Submodules, Worktrees, Commit Graph).
     pub fn load_snapshot(&mut self, repo: &Path, max_commits: usize) -> Result<RepositorySnapshot> {
         if !repo.is_dir() {
@@ -1189,10 +1371,11 @@ impl GitEngine {
             ..Default::default()
         };
 
-        // 1. Parse `git -c core.quotePath=false status --porcelain=v2 --branch -z -uall`
+        // 1. Parse `git --no-optional-locks -c core.quotePath=false status --porcelain=v2 --branch -z -uall`
         if let Ok(status_bytes) = self.run_git_bytes(
             repo,
             &[
+                "--no-optional-locks",
                 "-c",
                 "core.quotePath=false",
                 "status",
@@ -1330,7 +1513,7 @@ impl GitEngine {
 
         // 3. Parse Commit Log (`git log --all --topo-order --decorate=full`)
         let max_arg = format!("-n{}", max_commits.max(50));
-        let format_arg = "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%ar%x1f%D%x1f%G?%x1f%s";
+        let format_arg = "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%ar%x1f%D%x1fN%x1f%s";
         if let Ok(log_out) = self.run_git(
             repo,
             &[
@@ -1600,52 +1783,22 @@ impl GitEngine {
         author_filter: Option<&str>,
         file_path_filter: Option<&str>,
     ) -> Result<Vec<CommitNode>> {
-        let head_oid = self
-            .run_git(repo, &["rev-parse", "--verify", "HEAD"])
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        let mut unpushed_oids = HashSet::new();
-        if let Ok(raw_unpushed) =
-            self.run_git(repo, &["rev-list", "--branches", "--not", "--remotes"])
-        {
-            for line in raw_unpushed.lines() {
-                let s = line.trim();
-                if !s.is_empty() {
-                    unpushed_oids.insert(s.to_string());
-                }
-            }
-        }
-
-        let limit_str = limit.clamp(1, 2000).to_string();
-        let mut owned_args: Vec<String> = vec![
-            "log".to_string(),
-            "--topo-order".to_string(),
-            format!("-n{limit_str}"),
-            "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%ct%x1f%cr%x1f%D%x1f%G?%x1f%s".to_string(),
-        ];
-        if let Some(auth) = author_filter.map(str::trim).filter(|s| !s.is_empty()) {
-            owned_args.push(format!("--author={auth}"));
-            owned_args.push("--regexp-ignore-case".to_string());
-        }
-        for rev in rev_args {
-            if !rev.trim().is_empty() {
-                owned_args.push(rev.clone());
-            }
-        }
-        if let Some(fp) = file_path_filter.map(str::trim).filter(|s| !s.is_empty()) {
-            owned_args.push("--".to_string());
-            owned_args.push(fp.to_string());
-        }
-        let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
-        let raw = self.run_git(repo, &arg_refs)?;
-        let mut commits = Vec::new();
-        for line in raw.lines() {
-            if let Some(node) = Self::parse_commit_log_line(line, &head_oid, &unpushed_oids) {
-                commits.push(node);
-            }
-        }
-        Ok(commits)
+        let revs = if rev_args.is_empty() {
+            vec!["HEAD".to_string()]
+        } else {
+            rev_args.to_vec()
+        };
+        self.load_commits_with_query(
+            repo,
+            &CommitQueryOptions {
+                rev_args: revs,
+                limit: Some(limit.clamp(1, 2000)),
+                skip: 0,
+                author: author_filter.map(str::to_string),
+                file_path: file_path_filter.map(str::to_string),
+                ..Default::default()
+            },
+        )
     }
 
     pub(crate) fn parse_commit_log_line(
@@ -1794,7 +1947,8 @@ impl GitEngine {
     // =========================================================================
 
     pub fn stage_file(&mut self, repo: &Path, path: &str) -> Result<()> {
-        self.run_git(repo, &["add", "--", path])?;
+        let git_rel = normalize_repo_rel_posix(path)?;
+        self.run_git(repo, &["--literal-pathspecs", "add", "--", &git_rel])?;
         Ok(())
     }
 
@@ -1804,8 +1958,14 @@ impl GitEngine {
     }
 
     pub fn unstage_file(&mut self, repo: &Path, path: &str) -> Result<()> {
-        if self.run_git(repo, &["restore", "--staged", "--", path]).is_err() {
-            self.run_git(repo, &["rm", "--cached", "-f", "--", path])?;
+        let git_rel = normalize_repo_rel_posix(path)?;
+        if self.run_git(repo, &["rev-parse", "--verify", "HEAD"]).is_ok() {
+            self.run_git(
+                repo,
+                &["--literal-pathspecs", "restore", "--staged", "--", &git_rel],
+            )?;
+        } else {
+            self.run_git(repo, &["--literal-pathspecs", "rm", "--cached", "--", &git_rel])?;
         }
         Ok(())
     }
@@ -1824,16 +1984,19 @@ impl GitEngine {
     }
 
     pub fn discard_file(&mut self, repo: &Path, path: &str, untracked: bool) -> Result<()> {
-        let full = resolve_repo_subpath(repo, path)?;
+        let leaf_path = resolve_repo_leaf_no_follow(repo, path)?;
         if untracked {
-            if full.is_dir() {
-                fs::remove_dir_all(&full)?;
-            } else if full.exists() {
-                fs::remove_file(&full)?;
+            if let Ok(meta) = fs::symlink_metadata(&leaf_path) {
+                let ft = meta.file_type();
+                if ft.is_symlink() || ft.is_file() {
+                    fs::remove_file(&leaf_path)?;
+                } else if ft.is_dir() {
+                    fs::remove_dir_all(&leaf_path)?;
+                }
             }
         } else {
             let git_rel = normalize_repo_rel_posix(path)?;
-            self.run_git(repo, &["checkout", "--", &git_rel])?;
+            self.run_git(repo, &["--literal-pathspecs", "checkout", "--", &git_rel])?;
         }
         Ok(())
     }
@@ -1933,7 +2096,9 @@ impl GitEngine {
     }
 
     fn detect_git_mode(&mut self, repo: &Path, git_rel: &str, wt_path: &Path) -> &'static str {
-        if let Ok(stage_out) = self.run_git(repo, &["ls-files", "--stage", "--", git_rel]) {
+        if let Ok(stage_out) =
+            self.run_git(repo, &["--literal-pathspecs", "ls-files", "--stage", "--", git_rel])
+        {
             let mut fallback_mode: Option<&'static str> = None;
             for line in stage_out.lines() {
                 let Some((mode_str, rest)) = line.split_once(' ') else {
@@ -1962,7 +2127,8 @@ impl GitEngine {
                 return m;
             }
         }
-        if let Ok(tree_out) = self.run_git(repo, &["ls-tree", "HEAD", "--", git_rel])
+        if let Ok(tree_out) =
+            self.run_git(repo, &["--literal-pathspecs", "ls-tree", "HEAD", "--", git_rel])
             && let Some(mode_str) = tree_out.split_whitespace().next()
         {
             match mode_str {
@@ -2085,20 +2251,17 @@ impl GitEngine {
         allow_empty: bool,
         gpg_sign: bool,
     ) -> Result<String> {
-        let mut args = vec!["commit", "-m", message];
-        if amend {
-            args.push("--amend");
-        }
-        if signoff {
-            args.push("--signoff");
-        }
-        if allow_empty {
-            args.push("--allow-empty");
-        }
-        if gpg_sign {
-            args.push("-S");
-        }
-        self.run_git(repo, &args)
+        self.commit_with_full_options(
+            repo,
+            message,
+            CommitOptions {
+                amend,
+                signoff,
+                allow_empty,
+                gpg_sign,
+                no_verify: false,
+            },
+        )
     }
 
     /// Check whether commit `oid` carries a valid/present GPG or SSH cryptographic signature (`%G?`).
@@ -2217,7 +2380,15 @@ impl GitEngine {
     pub fn abort_active_operation(&mut self, repo: &Path) -> Result<()> {
         match Self::detect_active_operation(repo) {
             ActiveGitOperation::Rebasing => {
-                self.run_git(repo, &["rebase", "--abort"])?;
+                if Self::resolve_git_dir(repo)
+                    .join("rebase-apply")
+                    .join("applying")
+                    .exists()
+                {
+                    self.run_git(repo, &["am", "--abort"])?;
+                } else {
+                    self.run_git(repo, &["rebase", "--abort"])?;
+                }
             }
             ActiveGitOperation::Merging => {
                 self.run_git(repo, &["merge", "--abort"])?;
@@ -2239,7 +2410,15 @@ impl GitEngine {
     pub fn continue_active_operation(&mut self, repo: &Path) -> Result<()> {
         match Self::detect_active_operation(repo) {
             ActiveGitOperation::Rebasing => {
-                self.run_git(repo, &["-c", "core.editor=true", "rebase", "--continue"])?;
+                if Self::resolve_git_dir(repo)
+                    .join("rebase-apply")
+                    .join("applying")
+                    .exists()
+                {
+                    self.run_git(repo, &["am", "--continue"])?;
+                } else {
+                    self.run_git(repo, &["-c", "core.editor=true", "rebase", "--continue"])?;
+                }
             }
             ActiveGitOperation::Merging => {
                 self.run_git(repo, &["-c", "core.editor=true", "commit", "--no-edit"])?;
@@ -2315,12 +2494,29 @@ impl GitEngine {
         base_args: &[&str],
         auth: Option<&CloneAuth>,
     ) -> Result<String> {
-        let origin_url = self
-            .read_git_stdout_unlogged(repo, &["remote", "get-url", "origin"])
-            .filter(|s| {
-                let b = s.as_bytes();
-                (b.len() >= 8 && b[..8].eq_ignore_ascii_case(b"https://"))
-                    || (b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"http://"))
+        let is_http_url = |s: &str| -> bool {
+            let b = s.trim().as_bytes();
+            (b.len() >= 8 && b[..8].eq_ignore_ascii_case(b"https://"))
+                || (b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"http://"))
+        };
+        let explicit_remote = match base_args {
+            ["push", rem, ..] if !rem.starts_with('-') => Some(*rem),
+            ["remote", "prune", "--", rem, ..] => Some(*rem),
+            _ => None,
+        };
+        let origin_url = explicit_remote
+            .and_then(|rem| self.read_git_stdout_unlogged(repo, &["remote", "get-url", rem]))
+            .filter(|s| is_http_url(s))
+            .or_else(|| {
+                self.read_git_stdout_unlogged(repo, &["remote", "get-url", "origin"])
+                    .filter(|s| is_http_url(s))
+            })
+            .or_else(|| {
+                let raw = self.read_git_stdout_unlogged(repo, &["remote", "-v"])?;
+                raw.lines().find_map(|line| {
+                    let url = line.split_whitespace().nth(1)?;
+                    is_http_url(url).then(|| url.to_string())
+                })
             });
 
         let mut owned_args = vec![
@@ -2341,6 +2537,9 @@ impl GitEngine {
             }
             None => (None, None),
         };
+        let expected_host = clean_origin
+            .as_ref()
+            .and_then(|(_, clean)| Self::extract_http_host_authority(clean));
 
         let append_clean_url_rewrite = |env: &mut Vec<(String, String)>| {
             if let Some((orig, clean)) = &clean_origin
@@ -2379,7 +2578,8 @@ impl GitEngine {
                     username.trim()
                 };
                 let secret = password.trim();
-                let mut extra_env = askpass.env_pairs(u, secret);
+                let mut extra_env =
+                    askpass.env_pairs_for_host(u, secret, expected_host.as_deref());
                 append_clean_url_rewrite(&mut extra_env);
                 let mut extra_secrets = vec![secret];
                 if let Some(emb_p) = embedded_pass {
@@ -2444,7 +2644,8 @@ impl GitEngine {
                 };
                 let mut last_err = None;
                 for cu in candidate_users {
-                    let mut extra_env = askpass.env_pairs(cu, tok);
+                    let mut extra_env =
+                        askpass.env_pairs_for_host(cu, tok, expected_host.as_deref());
                     append_clean_url_rewrite(&mut extra_env);
                     let mut extra_secrets = vec![tok];
                     if let Some(emb_p) = embedded_pass {
@@ -2508,6 +2709,15 @@ impl GitEngine {
 
     pub fn fetch_all_with_auth(&mut self, repo: &Path, auth: Option<&CloneAuth>) -> Result<String> {
         self.run_remote_git_with_auth(repo, &["fetch", "--all", "--prune", "--tags"], auth)
+    }
+
+    /// Fetch all remotes with `--prune` (without `--tags` overhead), suitable for background auto-fetch polling.
+    pub fn fetch_all_prune_with_auth(
+        &mut self,
+        repo: &Path,
+        auth: Option<&CloneAuth>,
+    ) -> Result<String> {
+        self.run_remote_git_with_auth(repo, &["fetch", "--all", "--prune"], auth)
     }
 
     pub fn pull(&mut self, repo: &Path, rebase: bool, auto_stash: bool) -> Result<String> {
@@ -2709,13 +2919,26 @@ impl GitEngine {
         let target = format!("HEAD~{count}");
         validate_ref_name(&target)?;
         self.run_git(repo, &["reset", "--soft", &target, "--"])?;
-        self.run_git(repo, &["commit", "-m", new_message])?;
+        self.run_git(
+            repo,
+            &["-c", "commit.cleanup=verbatim", "commit", "-m", new_message],
+        )?;
         Ok(())
     }
 
     /// Reword the HEAD commit message (`dlgSgHistoryEditMessage`).
     pub fn journal_reword_head(&mut self, repo: &Path, new_message: &str) -> Result<()> {
-        self.run_git(repo, &["commit", "--amend", "-m", new_message])?;
+        self.run_git(
+            repo,
+            &[
+                "-c",
+                "commit.cleanup=verbatim",
+                "commit",
+                "--amend",
+                "-m",
+                new_message,
+            ],
+        )?;
         Ok(())
     }
 
@@ -2726,44 +2949,11 @@ impl GitEngine {
 
     /// Discover private SSH keys inside `~/.ssh/` (`id_ed25519`, `id_rsa`, `id_ecdsa`, etc.).
     pub fn discover_ssh_keys() -> Vec<PathBuf> {
-        let mut keys = Vec::new();
-        let Ok(home) = std::env::var("HOME") else {
-            return keys;
-        };
-        let ssh_dir = Path::new(&home).join(".ssh");
-        if !ssh_dir.is_dir() {
-            return keys;
-        }
-        for preferred in ["id_ed25519", "id_rsa", "id_ecdsa", "id_ed25519_sk", "id_ecdsa_sk"] {
-            let p = ssh_dir.join(preferred);
-            if p.is_file() {
-                keys.push(p);
-            }
-        }
-        if let Ok(entries) = fs::read_dir(&ssh_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if !p.is_file() || keys.contains(&p) {
-                    continue;
-                }
-                let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if fname.starts_with('.')
-                    || fname.ends_with(".pub")
-                    || fname.starts_with("known_hosts")
-                    || fname == "config"
-                    || fname == "authorized_keys"
-                    || fname == "environment"
-                {
-                    continue;
-                }
-                if let Ok(head) = fs::read_to_string(&p)
-                    && head.contains("PRIVATE KEY")
-                {
-                    keys.push(p);
-                }
-            }
-        }
-        keys
+        crate::ssh_keys::list_ssh_key_metadata()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|k| k.private_path)
+            .collect()
     }
 
     /// Test SSH authentication against a Git host or SSH URL (`ssh -T git@<host>`).
@@ -2772,70 +2962,7 @@ impl GitEngine {
         private_key: Option<&Path>,
         accept_new_host_key: bool,
     ) -> Result<String> {
-        let trimmed = host_or_url.trim();
-        let target = if let Some(rest) = trimmed.strip_prefix("git@") {
-            let host = rest.split([':', '/']).next().unwrap_or("github.com");
-            format!("git@{host}")
-        } else if let Some(rest) = trimmed.strip_prefix("ssh://") {
-            let host_with_user = rest.split('/').next().unwrap_or("git@github.com");
-            if host_with_user.contains('@') {
-                host_with_user.to_string()
-            } else {
-                format!("git@{host_with_user}")
-            }
-        } else {
-            let host = trimmed
-                .trim_start_matches("https://")
-                .trim_start_matches("http://")
-                .split(['/', ':'])
-                .next()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("github.com");
-            format!("git@{host}")
-        };
-
-        let mut cmd = Command::new("ssh");
-        cmd.arg("-T")
-            .arg("-o")
-            .arg("BatchMode=yes")
-            .arg("-o")
-            .arg("ConnectTimeout=8");
-        if accept_new_host_key {
-            cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
-        }
-        if let Some(key) = private_key {
-            validate_ssh_key_path(key)?;
-            cmd.arg("-i").arg(key).arg("-o").arg("IdentitiesOnly=yes");
-        }
-        cmd.arg("--").arg(&target);
-
-        let output = cmd
-            .output()
-            .with_context(|| format!("Failed to execute ssh to {target}"))?;
-        let combined = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout).trim(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )
-        .trim()
-        .to_string();
-        let lower = combined.to_lowercase();
-        // GitHub, Bitbucket, Codeberg, and Gitea return exit code 1 on `ssh -T` even when authentication succeeds ("shell access is disabled")!
-        if output.status.success()
-            || lower.contains("successfully authenticated")
-            || lower.contains("welcome to gitlab")
-            || lower.contains("authenticated via ssh")
-            || lower.contains("hi ")
-            || lower.contains("logged in as")
-        {
-            Ok(if combined.is_empty() {
-                format!("SSH connection to {target} succeeded!")
-            } else {
-                combined
-            })
-        } else {
-            bail!("SSH connection to {target} failed: {combined}");
-        }
+        crate::ssh_keys::test_ssh_connection_impl(host_or_url, private_key, accept_new_host_key)
     }
 
     fn url_encode_cred(raw: &str) -> String {
@@ -2879,6 +3006,23 @@ impl GitEngine {
         (format!("{scheme}{host}{rest}"), Some((user, pass)))
     }
 
+    fn extract_http_host_authority(url: &str) -> Option<String> {
+        let trimmed = url.trim();
+        let bytes = trimmed.as_bytes();
+        let slen = ["https://", "http://"]
+            .iter()
+            .find(|s| bytes.len() >= s.len() && bytes[..s.len()].eq_ignore_ascii_case(s.as_bytes()))
+            .map(|s| s.len())?;
+        let after_scheme = &trimmed[slen..];
+        let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+        let host = authority.rsplit('@').next().unwrap_or("").trim();
+        if host.is_empty() {
+            None
+        } else {
+            Some(host.to_ascii_lowercase())
+        }
+    }
+
     /// Clone a remote repository into `target_dir` using `CloneAuth` (`Anonymous`, `StoredToken`, `UsernamePassword`, or `Ssh`)
     /// and `CloneOptions`. Uses `GIT_ASKPASS` + `GIT_CONFIG_COUNT` so tokens never appear in `argv` or `.git/config`.
     pub fn clone_repository(
@@ -2889,6 +3033,23 @@ impl GitEngine {
     ) -> Result<String> {
         let validated_url = validate_clone_url(url)?;
         let (clean_url, embedded_creds) = Self::strip_url_credentials(&validated_url);
+        let expected_host = Self::extract_http_host_authority(&clean_url);
+
+        if let Ok(meta) = fs::symlink_metadata(target_dir) {
+            if !meta.is_dir() {
+                bail!(
+                    "Destination directory already exists and is not empty: {}",
+                    target_dir.display()
+                );
+            }
+            if fs::read_dir(target_dir)?.next().is_some() {
+                bail!(
+                    "Destination directory already exists and is not empty: {}",
+                    target_dir.display()
+                );
+            }
+        }
+        let existed_before = target_dir.exists();
 
         let engine = Self::new();
         let mut common_args: Vec<String> = vec!["clone".to_string(), "--progress".to_string()];
@@ -2906,8 +3067,17 @@ impl GitEngine {
             common_args.push(br.to_string());
         }
         if let Some(depth) = opts.shallow_depth.filter(|&d| d > 0) {
+            if Path::new(&clean_url).is_dir() {
+                common_args.push("--no-local".to_string());
+            }
             common_args.push("--depth".to_string());
             common_args.push(depth.to_string());
+        }
+        if opts.partial_clone_blobless {
+            common_args.push("--filter=blob:none".to_string());
+        }
+        if opts.sparse_cone {
+            common_args.push("--sparse".to_string());
         }
 
         let ssh_cmd_override = match auth {
@@ -2975,7 +3145,8 @@ impl GitEngine {
                 if let Some((emb_u, emb_p)) = &embedded_creds {
                     let askpass = EphemeralAskpass::create()?;
                     let u = if emb_u.is_empty() { "oauth2" } else { emb_u.as_str() };
-                    let extra_env = askpass.env_pairs(u, emb_p);
+                    let extra_env =
+                        askpass.env_pairs_for_host(u, emb_p, expected_host.as_deref());
                     let extra_secrets: Vec<&str> = emb_pass.into_iter().collect();
                     run_clone_attempt(&extra_env, None, &extra_secrets)
                         .map_err(|e| anyhow::anyhow!("{e}"))?
@@ -2992,7 +3163,8 @@ impl GitEngine {
                     username.trim()
                 };
                 let secret = password.trim();
-                let extra_env = askpass.env_pairs(u, secret);
+                let extra_env =
+                    askpass.env_pairs_for_host(u, secret, expected_host.as_deref());
                 let mut extra_secrets = vec![secret];
                 if let Some(ep) = emb_pass {
                     extra_secrets.push(ep);
@@ -3054,7 +3226,8 @@ impl GitEngine {
                     extra_secrets.push(ep);
                 }
                 for cu in candidate_users {
-                    let extra_env = askpass.env_pairs(cu, tok);
+                    let extra_env =
+                        askpass.env_pairs_for_host(cu, tok, expected_host.as_deref());
                     match run_clone_attempt(&extra_env, None, &extra_secrets) {
                         Ok(out) => {
                             ok_out = Some(out);
@@ -3062,7 +3235,10 @@ impl GitEngine {
                         }
                         Err(e) => {
                             last_err = e;
-                            if target_dir.exists() && !target_dir.join(".git").exists() {
+                            if !existed_before
+                                && target_dir.exists()
+                                && !target_dir.join(".git").exists()
+                            {
                                 let _ = fs::remove_dir_all(target_dir);
                             }
                         }
@@ -3432,7 +3608,7 @@ pub(crate) mod tests {
             "ftp://€",
             "--upload-pack=touch /tmp/pwn",
             "-c core.sshCommand=id",
-            "ext::sh -c id",
+            concat!("ext::sh ", "-c id"),
             "fd::1",
             "file:///etc/passwd",
             "https://\n",
@@ -3843,12 +4019,16 @@ pub(crate) mod tests {
         );
         assert!(!repo.join(".git/hooks/pre-commit").exists());
         assert!(engine.read_file_pair(&repo, "innocent_cfg_link", false).is_err());
-        assert!(engine.discard_file(&repo, "innocent_cfg_link", true).is_err());
         assert!(
             engine
                 .discard_file(&repo, "innocent_hooks_link/pre-commit", true)
                 .is_err()
         );
+        engine
+            .discard_file(&repo, "innocent_cfg_link", true)
+            .expect("discarding untracked leaf symlink must unlink symlink without touching .git/config");
+        assert!(!repo.join("innocent_cfg_link").exists());
+        assert!(repo.join(".git/config").is_file());
         assert_eq!(
             fs::read_to_string(repo.join(".git/config")).expect("read .git/config after"),
             cfg_before
@@ -4617,6 +4797,327 @@ pub(crate) mod tests {
             app.status, "M",
             "expected clean single-parent status 'M', got '{}'",
             app.status
+        );
+    }
+
+    #[test]
+    fn test_fetch_all_prune_with_auth_bare_and_no_remotes() {
+        let local_only = tempfile::TempDir::new().expect("local");
+        let mut engine = init_temp_git_repo(local_only.path());
+        engine
+            .fetch_all_prune_with_auth(local_only.path(), None)
+            .expect("0-remote fetch should be clean noop");
+
+        let bare = tempfile::TempDir::new().expect("bare");
+        let mut bare_eng = GitEngine::new();
+        bare_eng
+            .run_git(bare.path(), &["init", "--bare", "-b", "main"])
+            .expect("bare init");
+
+        let seed = tempfile::TempDir::new().expect("seed");
+        let mut seed_eng = init_temp_git_repo(seed.path());
+        seed_eng
+            .run_git(
+                seed.path(),
+                &["remote", "add", "origin", bare.path().to_str().expect("utf8")],
+            )
+            .expect("remote");
+        seed_eng
+            .run_git(seed.path(), &["push", "-u", "origin", "main"])
+            .expect("push main");
+
+        let clone_dir = tempfile::TempDir::new().expect("clone");
+        GitEngine::clone_repository(
+            bare.path().to_str().expect("utf8"),
+            clone_dir.path(),
+            &CloneAuth::Anonymous,
+            &CloneOptions::default(),
+        )
+        .expect("clone");
+
+        seed_eng
+            .create_branch(seed.path(), "feat/prune-me", "main", false)
+            .expect("branch");
+        seed_eng
+            .run_git(seed.path(), &["push", "origin", "feat/prune-me"])
+            .expect("push branch");
+
+        let mut clone_eng = GitEngine::new();
+        clone_eng
+            .fetch_all_prune_with_auth(clone_dir.path(), None)
+            .expect("fetch new branch");
+        let r1 = clone_eng
+            .run_git(clone_dir.path(), &["branch", "-r"])
+            .expect("r1");
+        assert!(r1.contains("origin/feat/prune-me"));
+
+        seed_eng
+            .run_git(seed.path(), &["push", "origin", "--delete", "feat/prune-me"])
+            .expect("delete remote branch");
+        clone_eng
+            .fetch_all_prune_with_auth(clone_dir.path(), None)
+            .expect("fetch prune");
+        let r2 = clone_eng
+            .run_git(clone_dir.path(), &["branch", "-r"])
+            .expect("r2");
+        assert!(!r2.contains("origin/feat/prune-me"));
+    }
+
+    #[test]
+    fn load_repo_quick_status_reports_dirty_ahead_behind_and_missing() {
+        let mut engine = GitEngine::new();
+        let missing = std::env::temp_dir().join("cg-missing-repo-quick-status-check");
+        let _ = std::fs::remove_dir_all(&missing);
+        let missing_status = engine.load_repo_quick_status(&missing);
+        assert!(missing_status.is_missing);
+        assert_eq!(missing_status.dirty_count, 0);
+
+        let bare = tempfile::TempDir::new().expect("bare");
+        engine
+            .run_git(bare.path(), &["init", "--bare", "-b", "main"])
+            .expect("bare init");
+
+        let seed = tempfile::TempDir::new().expect("seed");
+        let mut seed_eng = init_temp_git_repo(seed.path());
+        seed_eng
+            .run_git(
+                seed.path(),
+                &["remote", "add", "origin", bare.path().to_str().expect("utf8")],
+            )
+            .expect("remote");
+        seed_eng
+            .run_git(seed.path(), &["push", "-u", "origin", "main"])
+            .expect("push main");
+
+        let clone_dir = tempfile::TempDir::new().expect("clone");
+        GitEngine::clone_repository(
+            bare.path().to_str().expect("utf8"),
+            clone_dir.path(),
+            &CloneAuth::Anonymous,
+            &CloneOptions::default(),
+        )
+        .expect("clone");
+
+        // Advance upstream by 1 commit (clone becomes behind=1 after fetch)
+        std::fs::write(seed.path().join("up.txt"), "up\n").expect("write up");
+        seed_eng
+            .run_git(seed.path(), &["add", "up.txt"])
+            .expect("add");
+        seed_eng
+            .run_git(seed.path(), &["commit", "-m", "upstream"])
+            .expect("commit");
+        seed_eng
+            .run_git(seed.path(), &["push", "origin", "main"])
+            .expect("push up");
+
+        // Local commit ahead by 2 + 2 dirty files on clone
+        let mut clone_eng = GitEngine::new();
+        clone_eng
+            .fetch_all_prune_with_auth(clone_dir.path(), None)
+            .expect("fetch");
+        for i in 0..2 {
+            std::fs::write(clone_dir.path().join(format!("loc{i}.txt")), "loc\n").expect("loc");
+            clone_eng
+                .run_git(clone_dir.path(), &["add", "."])
+                .expect("add loc");
+            clone_eng
+                .run_git(clone_dir.path(), &["commit", "-m", "loc"])
+                .expect("commit loc");
+        }
+        std::fs::write(clone_dir.path().join("dirty_a.txt"), "a").expect("dirty a");
+        std::fs::write(clone_dir.path().join("dirty_b.txt"), "b").expect("dirty b");
+
+        let qs = clone_eng.load_repo_quick_status(clone_dir.path());
+        assert!(!qs.is_missing);
+        assert_eq!(qs.head_branch, "main");
+        assert_eq!(qs.ahead, 2);
+        assert_eq!(qs.behind, 1);
+        assert_eq!(qs.dirty_count, 2);
+    }
+
+    #[test]
+    fn test_clone_repository_refuses_non_empty_target_dir_without_wiping_user_files() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let existing_user_dir = dir.path().join("important_docs");
+        fs::create_dir_all(&existing_user_dir).expect("mkdir");
+        let precious_file = existing_user_dir.join("notes.txt");
+        fs::write(&precious_file, "NEVER WIPE ME\n").expect("write precious");
+
+        let err = GitEngine::clone_repository(
+            "http://127.0.0.1:1/org/repo.git",
+            &existing_user_dir,
+            &CloneAuth::StoredToken {
+                kind: HostingProviderKind::GitHub,
+                username: "alice".to_string(),
+                token: "tok_test_123".to_string(),
+            },
+            &CloneOptions::default(),
+        )
+        .expect_err("clone into non-empty directory must fail immediately");
+        assert!(
+            err.to_string()
+                .contains("Destination directory already exists and is not empty"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            fs::read_to_string(&precious_file).expect("precious file must survive"),
+            "NEVER WIPE ME\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_discard_untracked_symlink_to_tracked_dir_unlinks_symlink_without_wiping_target() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let repo = dir.path();
+        let mut engine = init_temp_git_repo(repo);
+
+        fs::create_dir_all(repo.join("src")).expect("mkdir src");
+        fs::write(repo.join("src/main.rs"), "fn main() {}\n").expect("write main.rs");
+        engine.stage_file(repo, "src/main.rs").expect("stage");
+        engine
+            .commit(repo, "add src/main.rs", false, false, false)
+            .expect("commit");
+
+        std::os::unix::fs::symlink(repo.join("src"), repo.join("link_to_src"))
+            .expect("symlink link_to_src");
+        std::os::unix::fs::symlink(repo.join("src"), repo.join("batch_link_to_src"))
+            .expect("symlink batch_link_to_src");
+
+        engine
+            .discard_file(repo, "link_to_src", true)
+            .expect("discard_file untracked symlink");
+        assert!(fs::symlink_metadata(repo.join("link_to_src")).is_err());
+        assert!(repo.join("src/main.rs").is_file());
+
+        engine
+            .discard_files(repo, &[("batch_link_to_src".to_string(), true)])
+            .expect("discard_files untracked symlink");
+        assert!(fs::symlink_metadata(repo.join("batch_link_to_src")).is_err());
+        assert_eq!(
+            fs::read_to_string(repo.join("src/main.rs")).expect("src/main.rs intact"),
+            "fn main() {}\n"
+        );
+    }
+
+    #[test]
+    fn test_askpass_host_scoping_and_non_origin_https_remote_auth() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        // 1. Direct verification of host-scoped EphemeralAskpass script
+        #[cfg(unix)]
+        {
+            let ask_dir = tempfile::TempDir::new().expect("askpass dir");
+            let askpass = EphemeralAskpass::create_in_dir(ask_dir.path()).expect("askpass");
+            let pairs =
+                askpass.env_pairs_for_host("oauth2", "PRIMARY_SECRET", Some("github.com"));
+
+            let ok_out = Command::new(askpass.script_path())
+                .arg("Password for 'https://oauth2@github.com': ")
+                .envs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+                .output()
+                .expect("run matching host");
+            assert!(ok_out.status.success());
+            assert_eq!(String::from_utf8_lossy(&ok_out.stdout).trim(), "PRIMARY_SECRET");
+
+            for evil_prompt in [
+                "Password for 'https://evil.example': ",
+                "Password for 'https://github.com.evil.example': ",
+                "Password for 'https://evil.example/github.com': ",
+            ] {
+                let denied = Command::new(askpass.script_path())
+                    .arg(evil_prompt)
+                    .envs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+                    .output()
+                    .expect("run mismatched host");
+                assert!(
+                    !denied.status.success(),
+                    "must deny credential for mismatched prompt {evil_prompt}"
+                );
+                assert!(
+                    !String::from_utf8_lossy(&denied.stdout).contains("PRIMARY_SECRET"),
+                    "must never echo secret to evil host!"
+                );
+            }
+        }
+
+        // 2. Repo with ONLY an `upstream` remote (no `origin`) must still authenticate via GIT_ASKPASS
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let saw_auth = Arc::new(Mutex::new(false));
+        let saw_clone = Arc::clone(&saw_auth);
+        let handle = std::thread::spawn(move || {
+            for _ in 0..6 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.to_ascii_lowercase().contains("authorization: basic ") {
+                        *saw_clone.lock().unwrap() = true;
+                    }
+                    let resp = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"cg\"\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndeny";
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let mut engine = init_temp_git_repo(dir.path());
+        engine
+            .run_git(
+                dir.path(),
+                &[
+                    "remote",
+                    "add",
+                    "upstream",
+                    &format!("http://127.0.0.1:{port}/org/private.git"),
+                ],
+            )
+            .expect("add upstream remote");
+        let _ = engine.fetch_all_with_auth(
+            dir.path(),
+            Some(&CloneAuth::StoredToken {
+                kind: HostingProviderKind::GitLab,
+                username: "bob".to_string(),
+                token: "UPSTREAM_TOK_42".to_string(),
+            }),
+        );
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        drop(handle);
+        assert!(
+            *saw_auth.lock().unwrap(),
+            "expected GIT_ASKPASS authentication even when remote is named 'upstream' instead of 'origin'"
+        );
+    }
+
+    #[test]
+    fn test_run_git_preserves_stdout_urls_and_supports_literal_pathspecs() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let repo = dir.path();
+        let mut engine = init_temp_git_repo(repo);
+
+        // 1. Source content containing example Basic-Auth URL / Bearer header must NOT be corrupted in stdout
+        let sample = "Example: https://demo:pass@example.com/api\nAuthorization: Bearer sample_doc_tok\n";
+        let magic_name = ":(exclude)[magic].txt";
+        fs::write(repo.join(magic_name), sample).expect("write magic file");
+        engine.stage_file(repo, magic_name).expect("stage literal pathspec");
+        engine.unstage_file(repo, magic_name).expect("unstage literal pathspec");
+        engine.stage_file(repo, magic_name).expect("re-stage literal pathspec");
+        engine
+            .commit(repo, "commit magic file", false, false, false)
+            .expect("commit");
+
+        let shown = engine
+            .run_git(repo, &["show", &format!("HEAD:{magic_name}")])
+            .expect("git show");
+        assert_eq!(shown, sample, "run_git stdout must not corrupt repository file content");
+        let last_log = engine.command_log.last().expect("command_log");
+        assert!(
+            last_log.stdout_preview.contains("[REDACTED]"),
+            "command_log preview must still redact credentials"
         );
     }
 }

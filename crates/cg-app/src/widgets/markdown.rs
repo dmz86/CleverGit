@@ -14,6 +14,24 @@ struct InlineStyle {
     strike: bool,
 }
 
+/// Render Markdown inside a themed card frame for PR descriptions and rich notes.
+pub(crate) fn render_markdown_card(
+    ui: &mut egui::Ui,
+    markdown: &str,
+    base_size: f32,
+    palette: &ThemePalette,
+) {
+    egui::Frame::NONE
+        .fill(to_color32(palette.bg_secondary))
+        .stroke(Stroke::new(1.0, panel_border_color(palette)))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            render_markdown(ui, markdown, base_size, palette);
+        });
+}
+
 /// Render Markdown (headings, lists, blockquotes, fenced code blocks, bold/italic/code/links)
 /// styled natively with CleverGit's active `ThemePalette`.
 pub(crate) fn render_markdown(

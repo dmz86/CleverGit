@@ -1,6 +1,7 @@
 use crate::app::CleverGitApp;
+use crate::modals::{DetachedDialogSpec, dialog_frame_colors, show_detached_dialog};
 use crate::state::PendingConfirmAction;
-use crate::theme::palette::{on_accent, panel_border_color, to_color32};
+use crate::theme::palette::{on_accent, to_color32};
 use crate::worker::{LocalGitOp, MutationPostHint};
 use cg_core::WindowPerspective;
 use egui::{self, Align, Layout, RichText};
@@ -12,26 +13,31 @@ impl CleverGitApp {
         };
         let mut open = true;
         let mut confirmed = false;
-        let mut cancelled = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        let bg = to_color32(self.palette.bg_secondary);
+        let mut cancelled = false;
         let fg = to_color32(self.palette.text_primary);
         let danger_bg = to_color32(self.palette.diff_del_fg);
         let on_danger = on_accent(&self.palette);
         let tr = self.config.i18n();
+        let colors = (
+            to_color32(self.palette.bg_secondary),
+            crate::theme::palette::panel_border_color(&self.palette),
+        );
 
-        egui::Window::new(&dlg.title)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .open(&mut open)
-            .frame(
-                egui::Frame::window(&ctx.style())
-                    .fill(bg)
-                    .stroke(egui::Stroke::new(1.0, panel_border_color(&self.palette))),
-            )
-            .show(ctx, |ui| {
-                ui.set_min_width(360.0);
-                ui.set_max_width(480.0);
+        show_detached_dialog(
+            ctx,
+            colors,
+            DetachedDialogSpec {
+                id: "cg_confirm_dialog",
+                title: &dlg.title,
+                default_size: [460.0, 185.0],
+                min_size: [380.0, 150.0],
+                embedded_max_size: None,
+                resizable: true,
+                show_close_x: true,
+            },
+            &mut open,
+            |_vp_ctx, ui| {
+                ui.set_min_width(340.0);
                 ui.label(RichText::new(&dlg.message).color(fg));
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
@@ -57,7 +63,8 @@ impl CleverGitApp {
                         }
                     });
                 });
-            });
+            },
+        );
 
         if confirmed {
             self.modals.confirm_dialog = None;
@@ -73,22 +80,42 @@ impl CleverGitApp {
         let log_len = self.engine.command_log.len();
         let muted_col = to_color32(self.palette.text_muted);
         let accent_col = to_color32(self.palette.accent);
-        egui::Window::new(tr.cmd_console_title)
-            .open(&mut open)
-            .default_size([680.0, 340.0])
-            .show(ctx, |ui| {
+        let colors = dialog_frame_colors(&self.palette);
+        show_detached_dialog(
+            ctx,
+            colors,
+            DetachedDialogSpec {
+                id: "cg_command_console_modal",
+                title: tr.cmd_console_title,
+                default_size: [720.0, 380.0],
+                min_size: [460.0, 220.0],
+                embedded_max_size: None,
+                resizable: true,
+                show_close_x: true,
+            },
+            &mut open,
+            |_vp_ctx, ui| {
+                let err_col = to_color32(self.palette.diff_del_fg);
+                let ok_col = to_color32(self.palette.diff_add_fg);
                 egui::ScrollArea::vertical()
                     .id_salt("git_command_console_scroll")
                     .auto_shrink([false, false])
-                    .show_rows(ui, 20.0, log_len, |ui, row_range| {
-                        for r_idx in row_range {
-                            let rec = &self.engine.command_log[log_len - 1 - r_idx];
+                    .show(ui, |ui| {
+                        for idx in 0..log_len {
+                            let rec = &self.engine.command_log[log_len - 1 - idx];
+                            let exit_col = if rec.exit_code == 0 { ok_col } else { err_col };
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new(format!("[{}]", rec.timestamp))
                                         .monospace()
                                         .size(11.0)
                                         .color(muted_col),
+                                );
+                                ui.label(
+                                    RichText::new(format!("exit {}", rec.exit_code))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(exit_col),
                                 );
                                 ui.label(
                                     RichText::new(&rec.command_line)
@@ -99,25 +126,40 @@ impl CleverGitApp {
                                 ui.label(
                                     RichText::new(format!("({} ms)", rec.duration_ms))
                                         .monospace()
-                                        .size(11.0),
+                                        .size(11.0)
+                                        .color(muted_col),
                                 );
                             });
+                            if !rec.stderr_preview.trim().is_empty() {
+                                ui.label(
+                                    RichText::new(rec.stderr_preview.trim())
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(err_col),
+                                );
+                            } else if rec.exit_code != 0 && !rec.stdout_preview.trim().is_empty() {
+                                ui.label(
+                                    RichText::new(rec.stdout_preview.trim())
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(muted_col),
+                                );
+                            }
                         }
                     });
-            });
+            },
+        );
         self.modals.show_command_console_modal = open;
     }
 
-    pub(crate) fn render_command_palette_modal(&mut self, ctx: &egui::Context) {
+    fn build_command_palette_actions(&self) -> Vec<(String, &'static str)> {
         let tr = self.config.i18n();
-        let mut picked_id: Option<&'static str> = None;
-        let mut close_now = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let clone_label = format!(
             "{} ({})",
             tr.clone_window_title,
             crate::shell::shortcuts::format_primary_shortcut("Shift+O")
         );
-        let actions: Vec<(String, &'static str)> = vec![
+        vec![
             (clone_label, "clone"),
             (format!("{} (Alt+1)", tr.persp_working_tree), "wt"),
             (format!("{} (Alt+2)", tr.persp_log_window), "log"),
@@ -138,38 +180,94 @@ impl CleverGitApp {
             (tr.mgr_tab_worktrees.to_string(), "mgr_worktrees"),
             (tr.mgr_tab_submodules.to_string(), "mgr_submodules"),
             (tr.mgr_tab_reflog.to_string(), "mgr_reflog"),
+            (tr.patch_menu_item.to_string(), "patch_workflow"),
+            (tr.stacks_menu_item.to_string(), "stacks_modal"),
+            (tr.stacks_create_child.to_string(), "stack_create_child"),
+            (tr.ssh_mgr_menu_item.to_string(), "ssh_key_manager"),
+            (tr.mono_menu_item.to_string(), "monorepo_scale"),
             (tr.commit_ai_compose.to_string(), "ai_compose"),
             (tr.hdr_stage_all.to_string(), "stage_all"),
-            (tr.hdr_undo_last_commit.to_string(), "undo_commit"),
-        ];
-
-        let (down_pressed, up_pressed, enter_pressed) = ctx.input_mut(|i| {
             (
-                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
-            )
-        });
-        let moved_by_key = down_pressed || up_pressed;
+                format!(
+                    "{} ({})",
+                    tr.hdr_undo_git_action,
+                    crate::shell::shortcuts::format_action_shortcut(
+                        &self.config,
+                        cg_core::ShortcutAction::UndoGit,
+                    )
+                ),
+                "undo_git_action",
+            ),
+            (tr.hdr_undo_last_commit.to_string(), "undo_commit"),
+        ]
+    }
 
-        egui::Window::new(tr.cmd_palette_title)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(480.0)
-            .anchor(egui::Align2::CENTER_TOP, [0.0, 90.0])
-            .show(ctx, |ui| {
+    pub(crate) fn render_command_palette_modal(&mut self, ctx: &egui::Context) {
+        let tr = self.config.i18n();
+        let actions = self.build_command_palette_actions();
+        let palette_chord = self
+            .config
+            .keybindings
+            .get(cg_core::ShortcutAction::CommandPalette);
+        let req_focus = ctx.data_mut(|d| {
+            let v = d
+                .get_temp::<bool>(egui::Id::new("cg_cmd_palette_req_focus"))
+                .unwrap_or(false);
+            d.insert_temp(egui::Id::new("cg_cmd_palette_req_focus"), false);
+            v
+        });
+        let mut picked_id: Option<&'static str> = None;
+        let mut open = self.modals.show_command_palette;
+        let mut close_now = false;
+        let colors = dialog_frame_colors(&self.palette);
+
+        show_detached_dialog(
+            ctx,
+            colors,
+            DetachedDialogSpec {
+                id: "cg_command_palette_modal",
+                title: tr.cmd_palette_title,
+                default_size: [520.0, 380.0],
+                min_size: [400.0, 260.0],
+                embedded_max_size: None,
+                resizable: true,
+                show_close_x: true,
+            },
+            &mut open,
+            |vp_ctx, ui| {
+                let detached = vp_ctx.viewport_id() != ctx.viewport_id();
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new("cg_cmd_palette_detached"), detached));
+                if detached
+                    && vp_ctx.input(|i| crate::shell::shortcuts::chord_pressed(i, palette_chord))
+                {
+                    close_now = true;
+                    return;
+                }
+                let (down_pressed, up_pressed, enter_pressed) = vp_ctx.input_mut(|i| {
+                    (
+                        i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                        i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                        i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                    )
+                });
+                let moved_by_key = down_pressed || up_pressed;
+
                 let te_resp = ui.add(
                     egui::TextEdit::singleline(&mut self.modals.command_palette_query)
                         .hint_text(tr.cmd_palette_input_hint)
                         .desired_width(f32::INFINITY),
                 );
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new("cg_cmd_palette_te_id"), te_resp.id));
                 let was_open_id = egui::Id::new("cg_cmd_palette_was_open");
-                let was_open = ctx
+                let was_open = vp_ctx
                     .data(|d| d.get_temp::<bool>(was_open_id))
                     .unwrap_or(false);
-                if !was_open {
+                if !was_open || req_focus {
+                    if req_focus {
+                        vp_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
                     te_resp.request_focus();
-                    ctx.data_mut(|d| d.insert_temp(was_open_id, true));
+                    vp_ctx.data_mut(|d| d.insert_temp(was_open_id, true));
                 }
                 if te_resp.changed() {
                     self.modals.command_palette_selected_idx = 0;
@@ -201,9 +299,10 @@ impl CleverGitApp {
                 }
 
                 let sel_idx = self.modals.command_palette_selected_idx;
+                let list_h = (ui.available_height() - 36.0).max(160.0);
                 egui::ScrollArea::vertical()
                     .id_salt("command_palette_scroll")
-                    .max_height(260.0)
+                    .max_height(list_h)
                     .auto_shrink([false, true])
                     .show_rows(ui, 22.0, matching.len(), |ui, row_range| {
                         for idx in row_range {
@@ -222,12 +321,15 @@ impl CleverGitApp {
                 if ui.button(tr.btn_close).clicked() {
                     close_now = true;
                 }
-            });
+            },
+        );
         if let Some(id) = picked_id {
             self.execute_command_palette_action(ctx, id);
+            self.modals.command_palette_query.clear();
             self.modals.show_command_palette = false;
             ctx.data_mut(|d| d.insert_temp(egui::Id::new("cg_cmd_palette_was_open"), false));
-        } else if close_now {
+        } else if close_now || !open {
+            self.modals.command_palette_query.clear();
             self.modals.show_command_palette = false;
             ctx.data_mut(|d| d.insert_temp(egui::Id::new("cg_cmd_palette_was_open"), false));
         }
@@ -330,6 +432,12 @@ impl CleverGitApp {
                     );
                 }
             }
+            _ => self.execute_command_palette_secondary_action(ctx, id),
+        }
+    }
+
+    fn execute_command_palette_secondary_action(&mut self, ctx: &egui::Context, id: &str) {
+        match id {
             "mgr_remotes" => self.open_repo_manager_tab(ctx, crate::state::RepoManagerTab::Remotes),
             "mgr_worktrees" => {
                 self.open_repo_manager_tab(ctx, crate::state::RepoManagerTab::Worktrees);
@@ -338,6 +446,25 @@ impl CleverGitApp {
                 self.open_repo_manager_tab(ctx, crate::state::RepoManagerTab::Submodules);
             }
             "mgr_reflog" => self.open_repo_manager_tab(ctx, crate::state::RepoManagerTab::Reflog),
+            "patch_workflow" => {
+                self.open_patch_dialog(ctx, crate::modals::patch_dialog::PatchDialogTab::Export);
+            }
+            "stacks_modal" => {
+                self.open_stacks_modal(ctx);
+            }
+            "stack_create_child" => {
+                if !self.snapshot.is_detached_head && !self.snapshot.head_branch.is_empty() {
+                    self.modals.stacks.new_child_parent = self.snapshot.head_branch.clone();
+                    self.modals.stacks.select_branch(Some(self.snapshot.head_branch.clone()));
+                }
+                self.open_stacks_modal(ctx);
+            }
+            "ssh_key_manager" => {
+                self.open_ssh_keys_modal(ctx);
+            }
+            "monorepo_scale" => {
+                self.open_monorepo_scale_modal(ctx);
+            }
             "ai_compose" => self.spawn_ai_compose(ctx),
             "stage_all" => {
                 let tr = self.config.i18n();
@@ -351,6 +478,7 @@ impl CleverGitApp {
                     );
                 }
             }
+            "undo_git_action" => self.trigger_git_undo(ctx),
             "undo_commit" => {
                 if let Some(repo) = self.config.active_repo_path.clone() {
                     self.request_confirmation(PendingConfirmAction::UndoLastCommit { repo });

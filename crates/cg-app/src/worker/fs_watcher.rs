@@ -111,6 +111,7 @@ pub(crate) struct FsWatcher {
     watcher: Arc<Mutex<RecommendedWatcher>>,
     watched: Arc<Mutex<WatchedState>>,
     stop_flag: Arc<AtomicBool>,
+    watch_epoch: Arc<AtomicU64>,
     suppress_until_ms: Arc<AtomicU64>,
     dirty_rx: mpsc::Receiver<PathBuf>,
     worker: Option<JoinHandle<()>>,
@@ -137,11 +138,13 @@ impl FsWatcher {
             watched_paths: Vec::new(),
         }));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let watch_epoch = Arc::new(AtomicU64::new(0));
         let suppress_until_ms = Arc::new(AtomicU64::new(0));
 
         let watcher_for_thread = Arc::clone(&watcher);
         let watched_for_thread = Arc::clone(&watched);
         let stop_for_thread = Arc::clone(&stop_flag);
+        let epoch_for_thread = Arc::clone(&watch_epoch);
         let suppress_for_thread = Arc::clone(&suppress_until_ms);
 
         let worker = std::thread::Builder::new()
@@ -149,11 +152,18 @@ impl FsWatcher {
             .spawn(move || {
                 let mut pending_deadline: Option<Instant> = None;
                 let mut first_event_at: Option<Instant> = None;
+                let mut last_seen_epoch = 0u64;
                 let max_wait = Duration::from_millis(1000);
 
                 loop {
                     if stop_for_thread.load(Ordering::Relaxed) {
                         break;
+                    }
+                    let cur_epoch = epoch_for_thread.load(Ordering::Acquire);
+                    if cur_epoch != last_seen_epoch {
+                        last_seen_epoch = cur_epoch;
+                        pending_deadline = None;
+                        first_event_at = None;
                     }
 
                     let wait_dur = match pending_deadline {
@@ -163,6 +173,13 @@ impl FsWatcher {
 
                     match raw_rx.recv_timeout(wait_dur) {
                         Ok(Ok(ev)) => {
+                            let cur_ev_epoch = epoch_for_thread.load(Ordering::Acquire);
+                            if cur_ev_epoch != last_seen_epoch {
+                                last_seen_epoch = cur_ev_epoch;
+                                pending_deadline = None;
+                                first_event_at = None;
+                                continue;
+                            }
                             let now_ms = epoch_ms_now();
                             if now_ms < suppress_for_thread.load(Ordering::Relaxed) {
                                 continue;
@@ -214,6 +231,12 @@ impl FsWatcher {
                         }
                         Ok(Err(_)) => {}
                         Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if epoch_for_thread.load(Ordering::Acquire) != last_seen_epoch {
+                                last_seen_epoch = epoch_for_thread.load(Ordering::Acquire);
+                                pending_deadline = None;
+                                first_event_at = None;
+                                continue;
+                            }
                             if let Some(dl) = pending_deadline
                                 && Instant::now() >= dl
                             {
@@ -238,6 +261,7 @@ impl FsWatcher {
             watcher,
             watched,
             stop_flag,
+            watch_epoch,
             suppress_until_ms,
             dirty_rx,
             worker,
@@ -259,6 +283,7 @@ impl FsWatcher {
     }
 
     pub(crate) fn unwatch_all(&self) {
+        self.watch_epoch.fetch_add(1, Ordering::Release);
         let old_paths = if let Ok(mut st) = self.watched.lock() {
             st.repo_root = None;
             st.git_dir = None;
@@ -271,6 +296,7 @@ impl FsWatcher {
                 let _ = w.unwatch(&p);
             }
         }
+        while self.dirty_rx.try_recv().is_ok() {}
     }
 
     pub(crate) fn watch_repo(&self, repo_root: &Path) -> Result<(), String> {

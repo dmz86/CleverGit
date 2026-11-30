@@ -66,6 +66,7 @@ pub(crate) enum UtilityIconKind {
     Branch,
     Tag,
     Stash,
+    Undo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -660,6 +661,21 @@ fn paint_extended_utility_icon(
             p.rect_stroke(doc, CornerRadius::same(1), Stroke::new(1.3, color), StrokeKind::Inside);
             let clip = Rect::from_center_size(Pos2::new(ic.x, ic.y - r * 0.7), Vec2::new(r * 0.65, r * 0.32));
             p.rect_filled(clip, CornerRadius::same(1), color);
+        }
+        UtilityIconKind::Undo => {
+            p.line_segment([Pos2::new(ic.x - r * 0.65, ic.y - r * 0.15), Pos2::new(ic.x + r * 0.45, ic.y - r * 0.15)], Stroke::new(1.5, color));
+            p.line_segment([Pos2::new(ic.x + r * 0.45, ic.y - r * 0.15), Pos2::new(ic.x + r * 0.65, ic.y + r * 0.2)], Stroke::new(1.5, color));
+            p.line_segment([Pos2::new(ic.x + r * 0.65, ic.y + r * 0.2), Pos2::new(ic.x + r * 0.3, ic.y + r * 0.55)], Stroke::new(1.5, color));
+            p.line_segment([Pos2::new(ic.x + r * 0.3, ic.y + r * 0.55), Pos2::new(ic.x - r * 0.35, ic.y + r * 0.55)], Stroke::new(1.5, color));
+            p.add(Shape::convex_polygon(
+                vec![
+                    Pos2::new(ic.x - r * 0.9, ic.y - r * 0.15),
+                    Pos2::new(ic.x - r * 0.35, ic.y - r * 0.65),
+                    Pos2::new(ic.x - r * 0.35, ic.y + r * 0.35),
+                ],
+                color,
+                Stroke::NONE,
+            ));
         }
         _ => {
             let box_r = Rect::from_center_size(ic, Vec2::splat(r * 1.5));

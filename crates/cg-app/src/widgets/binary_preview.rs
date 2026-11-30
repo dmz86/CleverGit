@@ -1,295 +1,22 @@
 use std::collections::HashMap;
-use std::io::Cursor;
-use std::sync::Arc;
 
 use cg_core::{I18n, ThemePalette};
-use cg_git::FileContent;
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2};
 
 use crate::theme::palette::panel_border_color;
 use crate::theme::to_color32;
 use crate::widgets::{apply_accessible_button, paint_focus_ring};
 
-const MAX_IMAGE_PIXELS: u64 = 16_000_000;
-const MAX_IMAGE_DIM: u32 = 1024;
-const MAX_HEX_BYTES: usize = 64 * 16;
-
-#[derive(Clone)]
-pub(crate) struct DecodedImageData {
-    pub(crate) width: usize,
-    pub(crate) height: usize,
-    pub(crate) color_image: Arc<egui::ColorImage>,
-}
-
-impl std::fmt::Debug for DecodedImageData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DecodedImageData")
-            .field("width", &self.width)
-            .field("height", &self.height)
-            .finish()
-    }
-}
-
-impl PartialEq for DecodedImageData {
-    fn eq(&self, other: &Self) -> bool {
-        self.width == other.width
-            && self.height == other.height
-            && (Arc::ptr_eq(&self.color_image, &other.color_image)
-                || self.color_image.as_raw() == other.color_image.as_raw())
-    }
-}
-
-impl Eq for DecodedImageData {}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum BinaryFormatKind {
-    PngImage,
-    JpegImage,
-    GifImage,
-    WebpImage,
-    BmpImage,
-    IcoIcon,
-    SvgVector,
-    ElfBinary,
-    PeExecutable,
-    MachOBinary,
-    PdfDocument,
-    ZipArchive,
-    GzipArchive,
-    WebAssembly,
-    SqliteDatabase,
-    FontAsset,
-    #[default]
-    GenericBinary,
-}
-
-impl BinaryFormatKind {
-    pub(crate) fn label(self, tr: &'static I18n) -> &'static str {
-        match self {
-            Self::PngImage => tr.bin_fmt_png,
-            Self::JpegImage => tr.bin_fmt_jpeg,
-            Self::GifImage => tr.bin_fmt_gif,
-            Self::WebpImage => tr.bin_fmt_webp,
-            Self::BmpImage => tr.bin_fmt_bmp,
-            Self::IcoIcon => tr.bin_fmt_ico,
-            Self::SvgVector => tr.bin_fmt_svg,
-            Self::ElfBinary => tr.bin_fmt_elf,
-            Self::PeExecutable => tr.bin_fmt_pe,
-            Self::MachOBinary => tr.bin_fmt_macho,
-            Self::PdfDocument => tr.bin_fmt_pdf,
-            Self::ZipArchive => tr.bin_fmt_zip,
-            Self::GzipArchive => tr.bin_fmt_gzip,
-            Self::WebAssembly => tr.bin_fmt_wasm,
-            Self::SqliteDatabase => tr.bin_fmt_sqlite,
-            Self::FontAsset => tr.bin_fmt_font,
-            Self::GenericBinary => tr.bin_fmt_generic,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct BinarySidePreview {
-    pub(crate) exists: bool,
-    pub(crate) byte_len: usize,
-    pub(crate) is_truncated: bool,
-    pub(crate) format_kind: BinaryFormatKind,
-    pub(crate) image: Option<DecodedImageData>,
-    pub(crate) hex_lines: Vec<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct BinaryPairPreview {
-    pub(crate) path: String,
-    pub(crate) old: BinarySidePreview,
-    pub(crate) new: BinarySidePreview,
-}
-
-pub(crate) fn build_binary_pair_preview(
-    path: &str,
-    old_fc: Option<&FileContent>,
-    new_fc: Option<&FileContent>,
-) -> BinaryPairPreview {
-    BinaryPairPreview {
-        path: path.to_string(),
-        old: build_side_preview(path, old_fc),
-        new: build_side_preview(path, new_fc),
-    }
-}
-
-fn build_side_preview(path: &str, fc_opt: Option<&FileContent>) -> BinarySidePreview {
-    let Some(fc) = fc_opt else {
-        return BinarySidePreview::default();
-    };
-    if !fc.exists && fc.raw_bytes.is_empty() && fc.byte_len == 0 {
-        return BinarySidePreview::default();
-    }
-    let bytes = &fc.raw_bytes;
-    let (format_kind, is_raster_image) = detect_binary_format_kind(path, bytes);
-    let image = if is_raster_image && !bytes.is_empty() {
-        decode_raster_image_capped(bytes)
-    } else {
-        None
-    };
-    let hex_lines = format_hex_dump_lines(bytes);
-    BinarySidePreview {
-        exists: fc.exists || !bytes.is_empty() || fc.byte_len > 0,
-        byte_len: fc.byte_len,
-        is_truncated: fc.is_truncated,
-        format_kind,
-        image,
-        hex_lines,
-    }
-}
-
-pub(crate) fn detect_binary_format_kind(path: &str, bytes: &[u8]) -> (BinaryFormatKind, bool) {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return (BinaryFormatKind::PngImage, true);
-    }
-    if bytes.starts_with(b"\xFF\xD8\xFF") {
-        return (BinaryFormatKind::JpegImage, true);
-    }
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return (BinaryFormatKind::GifImage, true);
-    }
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return (BinaryFormatKind::WebpImage, true);
-    }
-    if bytes.starts_with(b"BM") && bytes.len() >= 14 {
-        return (BinaryFormatKind::BmpImage, true);
-    }
-    if bytes.starts_with(b"\x00\x00\x01\x00") {
-        return (BinaryFormatKind::IcoIcon, true);
-    }
-    if bytes.starts_with(b"\x7fELF") {
-        return (BinaryFormatKind::ElfBinary, false);
-    }
-    if bytes.starts_with(b"MZ") {
-        return (BinaryFormatKind::PeExecutable, false);
-    }
-    if bytes.starts_with(b"\xFE\xED\xFA\xCE")
-        || bytes.starts_with(b"\xFE\xED\xFA\xCF")
-        || bytes.starts_with(b"\xCE\xFA\xED\xFE")
-        || bytes.starts_with(b"\xCF\xFA\xED\xFE")
-        || bytes.starts_with(b"\xCA\xFE\xBA\xBE")
-    {
-        return (BinaryFormatKind::MachOBinary, false);
-    }
-    if bytes.starts_with(b"%PDF-") {
-        return (BinaryFormatKind::PdfDocument, false);
-    }
-    if bytes.starts_with(b"PK\x03\x04") {
-        return (BinaryFormatKind::ZipArchive, false);
-    }
-    if bytes.starts_with(b"\x1F\x8B") {
-        return (BinaryFormatKind::GzipArchive, false);
-    }
-    if bytes.starts_with(b"\x00asm") {
-        return (BinaryFormatKind::WebAssembly, false);
-    }
-    if bytes.starts_with(b"SQLite format 3\0") {
-        return (BinaryFormatKind::SqliteDatabase, false);
-    }
-    let ext = path
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(path)
-        .rsplit_once('.')
-        .map(|(_, e)| e.to_ascii_lowercase());
-    let kind = match ext.as_deref() {
-        Some("png") => BinaryFormatKind::PngImage,
-        Some("jpg" | "jpeg") => BinaryFormatKind::JpegImage,
-        Some("gif") => BinaryFormatKind::GifImage,
-        Some("webp") => BinaryFormatKind::WebpImage,
-        Some("bmp") => BinaryFormatKind::BmpImage,
-        Some("ico") => BinaryFormatKind::IcoIcon,
-        Some("svg") => BinaryFormatKind::SvgVector,
-        Some("wasm") => BinaryFormatKind::WebAssembly,
-        Some("pdf") => BinaryFormatKind::PdfDocument,
-        Some("ttf" | "otf" | "woff" | "woff2") => BinaryFormatKind::FontAsset,
-        _ => BinaryFormatKind::GenericBinary,
-    };
-    (kind, false)
-}
-
 #[cfg(test)]
-pub(crate) fn detect_binary_format(
-    path: &str,
-    bytes: &[u8],
-    tr: &'static I18n,
-) -> (&'static str, bool) {
-    let (kind, is_img) = detect_binary_format_kind(path, bytes);
-    (kind.label(tr), is_img)
-}
+pub(crate) use super::binary_preview_model::{
+    BinaryFormatKind, detect_binary_format, format_hex_dump_lines,
+};
+pub(crate) use super::binary_preview_model::{
+    BinaryPairPreview, BinarySidePreview, DecodedImageData, build_binary_pair_preview, is_svg_path,
+};
+pub(crate) use super::image_diff::BinaryPreviewScope;
 
-fn decode_raster_image_capped(bytes: &[u8]) -> Option<DecodedImageData> {
-    if let Ok(reader) = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()
-        && let Ok((w, h)) = reader.into_dimensions()
-        && u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS
-    {
-        return None;
-    }
-    let decoded = image::load_from_memory(bytes).ok()?;
-    let orig_w = decoded.width();
-    let orig_h = decoded.height();
-    if u64::from(orig_w) * u64::from(orig_h) > MAX_IMAGE_PIXELS {
-        return None;
-    }
-    let resized = if orig_w > MAX_IMAGE_DIM || orig_h > MAX_IMAGE_DIM {
-        decoded.resize(
-            MAX_IMAGE_DIM,
-            MAX_IMAGE_DIM,
-            image::imageops::FilterType::Triangle,
-        )
-    } else {
-        decoded
-    };
-    let rgba = resized.to_rgba8();
-    let width = rgba.width() as usize;
-    let height = rgba.height() as usize;
-    let color_image = Arc::new(egui::ColorImage::from_rgba_unmultiplied(
-        [width, height],
-        rgba.as_raw(),
-    ));
-    Some(DecodedImageData {
-        width: orig_w as usize,
-        height: orig_h as usize,
-        color_image,
-    })
-}
-
-pub(crate) fn format_hex_dump_lines(bytes: &[u8]) -> Vec<String> {
-    use std::fmt::Write;
-    let slice = &bytes[..bytes.len().min(MAX_HEX_BYTES)];
-    let mut lines = Vec::with_capacity(slice.len().div_ceil(16));
-    for (row_idx, chunk) in slice.chunks(16).enumerate() {
-        let offset = row_idx * 16;
-        let mut hex_left = String::with_capacity(24);
-        let mut hex_right = String::with_capacity(24);
-        let mut ascii = String::with_capacity(16);
-        for i in 0..16 {
-            let target = if i < 8 { &mut hex_left } else { &mut hex_right };
-            if i != 0 && i != 8 {
-                target.push(' ');
-            }
-            if let Some(&b) = chunk.get(i) {
-                let _ = write!(target, "{b:02X}");
-                let ch = if (0x20..=0x7E).contains(&b) {
-                    b as char
-                } else {
-                    '.'
-                };
-                ascii.push(ch);
-            } else {
-                target.push_str("  ");
-                ascii.push(' ');
-            }
-        }
-        lines.push(format!("{offset:08X}  {hex_left}  {hex_right}  |{ascii}|"));
-    }
-    lines
-}
-
-/// Render side-by-side binary/image preview with alpha checkerboard, byte delta, and `[Image | Hex]` tabs.
+/// Test-compatible adapter preserving `HashMap<(u64, bool, bool), egui::TextureHandle>` callers.
 #[allow(dead_code)]
 pub(crate) fn render_binary_pair_preview(
     ui: &mut egui::Ui,
@@ -299,29 +26,42 @@ pub(crate) fn render_binary_pair_preview(
     palette: &ThemePalette,
     tr: &'static I18n,
 ) {
+    let mut lru = crate::widgets::image_diff::ImageDiffTextureCache::default();
+    for (&(g, c, is_new), handle) in texture_cache.iter() {
+        let s = if c {
+            BinaryPreviewScope::CommitDiff
+        } else {
+            BinaryPreviewScope::WorkingTree
+        };
+        let _ = lru.get_or_insert((g, s, u8::from(is_new), 0), || handle.clone());
+    }
     render_binary_pair_preview_scoped(
         ui,
         preview,
-        texture_cache,
+        &mut lru,
         diff_gen,
-        false,
+        BinaryPreviewScope::WorkingTree,
         palette,
         tr,
     );
+    texture_cache.clear();
+    for (k, handle) in lru.iter_base_handles() {
+        texture_cache.insert(k, handle.clone());
+    }
 }
 
 #[allow(dead_code)]
 pub(crate) fn render_binary_pair_preview_scoped(
     ui: &mut egui::Ui,
     preview: &BinaryPairPreview,
-    texture_cache: &mut HashMap<(u64, bool, bool), egui::TextureHandle>,
+    texture_cache: &mut crate::widgets::image_diff::ImageDiffTextureCache,
     diff_gen: u64,
-    is_commit_diff: bool,
+    scope: BinaryPreviewScope,
     palette: &ThemePalette,
     tr: &'static I18n,
 ) {
     let has_any_image = preview.old.image.is_some() || preview.new.image.is_some();
-    let tab_id = ui.make_persistent_id(("binary_preview_hex_tab", is_commit_diff));
+    let tab_id = ui.make_persistent_id(("binary_preview_hex_tab", scope));
     let mut show_hex = ui
         .data(|d| d.get_temp::<bool>(tab_id))
         .unwrap_or(!has_any_image);
@@ -343,58 +83,252 @@ pub(crate) fn render_binary_pair_preview_scoped(
         to_color32(palette.text_muted)
     };
 
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(tr.diff_binary_title).strong().size(12.0));
-        ui.label(
-            RichText::new(format!(
-                "{}: {} B -> {} B ({delta_str})",
-                tr.diff_binary_sizes, preview.old.byte_len, preview.new.byte_len
-            ))
-            .monospace()
-            .size(11.0)
-            .color(delta_col),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let hex_resp = ui.selectable_label(show_hex, tr.binary_hex_tab);
-            apply_accessible_button(&hex_resp, tr.binary_hex_tab, Some(show_hex), true);
-            if hex_resp.has_focus() {
-                paint_focus_ring(ui, hex_resp.rect, CornerRadius::same(4), palette);
-            }
-            if hex_resp.clicked() {
-                show_hex = true;
-            }
-            let img_resp = ui
-                .add_enabled_ui(has_any_image, |ui| {
-                    ui.selectable_label(!show_hex && has_any_image, tr.binary_image_tab)
-                })
-                .inner;
-            apply_accessible_button(
-                &img_resp,
-                tr.binary_image_tab,
-                Some(!show_hex && has_any_image),
-                has_any_image,
-            );
-            if has_any_image && img_resp.has_focus() {
-                paint_focus_ring(ui, img_resp.rect, CornerRadius::same(4), palette);
-            }
-            if img_resp.clicked() {
-                show_hex = false;
-            }
-        });
-    });
+    show_hex = render_binary_preview_header(
+        ui,
+        preview,
+        &delta_str,
+        delta_col,
+        has_any_image,
+        show_hex,
+        palette,
+        tr,
+    );
     ui.data_mut(|d| d.insert_temp(tab_id, show_hex));
     ui.add_space(4.0);
 
+    if !show_hex && has_any_image {
+        crate::widgets::image_diff::render_interactive_image_diff(
+            ui,
+            preview,
+            texture_cache,
+            diff_gen,
+            scope,
+            palette,
+            tr,
+        );
+    } else {
+        let ctx = ui.ctx().clone();
+        render_binary_side_cards_row(
+            ui,
+            &ctx,
+            preview,
+            show_hex,
+            texture_cache,
+            diff_gen,
+            scope,
+            palette,
+            tr,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_binary_preview_header(
+    ui: &mut egui::Ui,
+    preview: &BinaryPairPreview,
+    delta_str: &str,
+    delta_col: Color32,
+    has_any_image: bool,
+    mut show_hex: bool,
+    palette: &ThemePalette,
+    tr: &'static I18n,
+) -> bool {
+    let size_text = format!(
+        "{}: {} B -> {} B ({delta_str})",
+        tr.diff_binary_sizes, preview.old.byte_len, preview.new.byte_len
+    );
+    let title_w = crate::theme::fonts::measure_text_width(
+        ui,
+        egui::FontId::proportional(12.0),
+        tr.diff_binary_title,
+    );
+    let size_w = crate::theme::fonts::measure_text_width(
+        ui,
+        egui::FontId::monospace(11.0),
+        &size_text,
+    );
+    let tabs_w = crate::theme::fonts::measure_text_width(
+        ui,
+        egui::FontId::proportional(12.0),
+        tr.binary_hex_tab,
+    ) + crate::theme::fonts::measure_text_width(
+        ui,
+        egui::FontId::proportional(12.0),
+        tr.binary_image_tab,
+    ) + 32.0;
+
+    if title_w + size_w + tabs_w + 28.0 <= ui.available_width() {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tr.diff_binary_title).strong().size(12.0));
+            ui.label(
+                RichText::new(&size_text)
+                    .monospace()
+                    .size(11.0)
+                    .color(delta_col),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                show_hex = render_binary_preview_tabs(
+                    ui,
+                    has_any_image,
+                    show_hex,
+                    true,
+                    palette,
+                    tr,
+                );
+            });
+        });
+    } else {
+        let avail_w = ui.available_width();
+        ui.vertical(|ui| {
+            if title_w + size_w + 12.0 <= avail_w {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(tr.diff_binary_title).strong().size(12.0));
+                    ui.label(
+                        RichText::new(&size_text)
+                            .monospace()
+                            .size(11.0)
+                            .color(delta_col),
+                    );
+                });
+            } else {
+                ui.label(RichText::new(tr.diff_binary_title).strong().size(12.0));
+                ui.label(
+                    RichText::new(&size_text)
+                        .monospace()
+                        .size(11.0)
+                        .color(delta_col),
+                );
+            }
+            ui.horizontal_wrapped(|ui| {
+                show_hex = render_binary_preview_tabs(
+                    ui,
+                    has_any_image,
+                    show_hex,
+                    false,
+                    palette,
+                    tr,
+                );
+            });
+        });
+    }
+    show_hex
+}
+
+fn render_binary_preview_tabs(
+    ui: &mut egui::Ui,
+    has_any_image: bool,
+    mut show_hex: bool,
+    hex_first: bool,
+    palette: &ThemePalette,
+    tr: &'static I18n,
+) -> bool {
+    let render_hex = |ui: &mut egui::Ui, show_hex: &mut bool| {
+        let hex_resp = ui.selectable_label(*show_hex, tr.binary_hex_tab);
+        apply_accessible_button(&hex_resp, tr.binary_hex_tab, Some(*show_hex), true);
+        if hex_resp.has_focus() {
+            paint_focus_ring(ui, hex_resp.rect, CornerRadius::same(4), palette);
+        }
+        if hex_resp.clicked() {
+            *show_hex = true;
+        }
+    };
+    let render_img = |ui: &mut egui::Ui, show_hex: &mut bool| {
+        let img_resp = ui
+            .add_enabled_ui(has_any_image, |ui| {
+                ui.selectable_label(!*show_hex && has_any_image, tr.binary_image_tab)
+            })
+            .inner;
+        apply_accessible_button(
+            &img_resp,
+            tr.binary_image_tab,
+            Some(!*show_hex && has_any_image),
+            has_any_image,
+        );
+        if has_any_image && img_resp.has_focus() {
+            paint_focus_ring(ui, img_resp.rect, CornerRadius::same(4), palette);
+        }
+        if img_resp.clicked() {
+            *show_hex = false;
+        }
+    };
+    if hex_first {
+        render_hex(ui, &mut show_hex);
+        render_img(ui, &mut show_hex);
+    } else {
+        render_img(ui, &mut show_hex);
+        render_hex(ui, &mut show_hex);
+    }
+    show_hex
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_svg_preview_or_fallthrough(
+    ui: &mut egui::Ui,
+    meta: &crate::state::caches::DiffPairMeta,
+    texture_cache: &mut crate::widgets::image_diff::ImageDiffTextureCache,
+    diff_gen: u64,
+    scope: BinaryPreviewScope,
+    scope_tag: &str,
+    palette: &ThemePalette,
+    tr: &'static I18n,
+) -> bool {
+    if meta.any_binary() {
+        return false;
+    }
+    let Some(preview) = meta
+        .binary_preview
+        .as_ref()
+        .filter(|p| p.old.image.is_some() || p.new.image.is_some())
+    else {
+        return false;
+    };
+    let svg_id = ui.make_persistent_id((scope_tag, diff_gen, scope));
+    let mut show_text = ui.data(|d| d.get_temp::<bool>(svg_id)).unwrap_or(false);
+    ui.horizontal(|ui| {
+        if ui.selectable_label(!show_text, tr.binary_image_tab).clicked() {
+            show_text = false;
+        }
+        if ui.selectable_label(show_text, "XML").clicked() {
+            show_text = true;
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(svg_id, show_text));
+    if !show_text {
+        render_binary_pair_preview_scoped(
+            ui,
+            preview,
+            texture_cache,
+            diff_gen,
+            scope,
+            palette,
+            tr,
+        );
+        return true;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_binary_side_cards_row(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    preview: &BinaryPairPreview,
+    show_hex: bool,
+    texture_cache: &mut crate::widgets::image_diff::ImageDiffTextureCache,
+    diff_gen: u64,
+    scope: BinaryPreviewScope,
+    palette: &ThemePalette,
+    tr: &'static I18n,
+) {
     let avail_w = ui.available_width();
     let avail_h = ui.available_height().max(120.0);
-    let col_w = ((avail_w - 8.0) * 0.5).max(120.0);
-    let ctx = ui.ctx().clone();
+    let col_w = ((avail_w - 8.0) * 0.5).floor().max(64.0);
 
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         render_binary_side_card(
             ui,
-            &ctx,
+            ctx,
             tr.bin_old_base,
             &preview.old,
             false,
@@ -403,13 +337,13 @@ pub(crate) fn render_binary_pair_preview_scoped(
             avail_h,
             texture_cache,
             diff_gen,
-            is_commit_diff,
+            scope,
             palette,
             tr,
         );
         render_binary_side_card(
             ui,
-            &ctx,
+            ctx,
             tr.bin_new_target,
             &preview.new,
             true,
@@ -418,11 +352,98 @@ pub(crate) fn render_binary_pair_preview_scoped(
             avail_h,
             texture_cache,
             diff_gen,
-            is_commit_diff,
+            scope,
             palette,
             tr,
         );
     });
+}
+
+fn render_binary_side_card_header(
+    ui: &mut egui::Ui,
+    title: &str,
+    side: &BinarySidePreview,
+    inner_w: f32,
+    palette: &ThemePalette,
+    tr: &'static I18n,
+) {
+    let meta_text = if side.exists {
+        let fmt_lbl = side.format_kind.label(tr);
+        Some(if let Some(img) = &side.image {
+            format!("{fmt_lbl} ({}x{}, {} B)", img.width, img.height, side.byte_len)
+        } else {
+            format!("{fmt_lbl} ({} B)", side.byte_len)
+        })
+    } else {
+        None
+    };
+    let title_font = egui::FontId::proportional(11.5);
+    let meta_font = egui::FontId::monospace(10.5);
+    let title_w = crate::theme::fonts::measure_text_width(ui, title_font.clone(), title);
+    let meta_w = meta_text
+        .as_deref()
+        .map_or(0.0, |m| crate::theme::fonts::measure_text_width(ui, meta_font.clone(), m));
+
+    if meta_text.is_none() || title_w + meta_w + 10.0 <= inner_w {
+        ui.horizontal(|ui| {
+            let display_title = if title_w > inner_w {
+                crate::theme::fonts::truncate_text_to_width(ui, title, &title_font, inner_w)
+            } else {
+                title.to_string()
+            };
+            let title_resp = ui.add(
+                egui::Label::new(RichText::new(&display_title).strong().size(11.5)).extend(),
+            );
+            if display_title != title {
+                title_resp.on_hover_text(title);
+            }
+            if let Some(meta) = &meta_text {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(meta)
+                            .monospace()
+                            .size(10.5)
+                            .color(to_color32(palette.text_muted)),
+                    )
+                    .extend(),
+                );
+            }
+        });
+    } else {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let display_title = if title_w > inner_w {
+                crate::theme::fonts::truncate_text_to_width(ui, title, &title_font, inner_w)
+            } else {
+                title.to_string()
+            };
+            let title_resp = ui.add(
+                egui::Label::new(RichText::new(&display_title).strong().size(11.5)).extend(),
+            );
+            if display_title != title {
+                title_resp.on_hover_text(title);
+            }
+            if let Some(meta) = &meta_text {
+                let display_meta = if meta_w > inner_w {
+                    crate::theme::fonts::truncate_text_to_width(ui, meta, &meta_font, inner_w)
+                } else {
+                    meta.clone()
+                };
+                let meta_resp = ui.add(
+                    egui::Label::new(
+                        RichText::new(&display_meta)
+                            .monospace()
+                            .size(10.5)
+                            .color(to_color32(palette.text_muted)),
+                    )
+                    .extend(),
+                );
+                if display_meta != *meta {
+                    meta_resp.on_hover_text(meta);
+                }
+            }
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -435,112 +456,100 @@ fn render_binary_side_card(
     show_hex: bool,
     card_w: f32,
     card_h: f32,
-    texture_cache: &mut HashMap<(u64, bool, bool), egui::TextureHandle>,
+    texture_cache: &mut crate::widgets::image_diff::ImageDiffTextureCache,
     diff_gen: u64,
-    is_commit_diff: bool,
+    scope: BinaryPreviewScope,
     palette: &ThemePalette,
     tr: &'static I18n,
 ) {
     let border_col = panel_border_color(palette);
+    let inner_w = (card_w - 18.0).max(46.0);
     egui::Frame::NONE
         .fill(to_color32(palette.bg_secondary))
         .stroke(Stroke::new(1.0, border_col))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
-            ui.set_min_width((card_w - 18.0).max(100.0));
-            ui.set_max_width((card_w - 18.0).max(100.0));
-            ui.set_min_height((card_h - 18.0).max(80.0));
+            ui.vertical(|ui| {
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
+                ui.set_min_height((card_h - 18.0).max(80.0));
 
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(title).strong().size(11.5));
-                if side.exists {
-                    let fmt_lbl = side.format_kind.label(tr);
-                    let meta = if let Some(img) = &side.image {
-                        format!("{fmt_lbl} ({}x{}, {} B)", img.width, img.height, side.byte_len)
-                    } else {
-                        format!("{fmt_lbl} ({} B)", side.byte_len)
-                    };
+                render_binary_side_card_header(ui, title, side, inner_w, palette, tr);
+                ui.add_space(4.0);
+
+                if !side.exists {
                     ui.label(
-                        RichText::new(meta)
-                            .monospace()
-                            .size(10.5)
+                        RichText::new(tr.bin_not_present)
+                            .size(11.0)
                             .color(to_color32(palette.text_muted)),
                     );
+                    return;
                 }
-            });
-            ui.add_space(4.0);
 
-            if !side.exists {
-                ui.label(
-                    RichText::new(tr.bin_not_present)
-                        .size(11.0)
-                        .color(to_color32(palette.text_muted)),
-                );
-                return;
-            }
-
-            if !show_hex && let Some(img) = &side.image {
-                let key = (diff_gen, is_commit_diff, is_new_side);
-                let tex = texture_cache
-                    .entry(key)
-                    .or_insert_with(|| {
-                        let name = format!("cg_bin_{diff_gen}_{is_commit_diff}_{is_new_side}");
+                if !show_hex && let Some(img) = &side.image {
+                    let key = (diff_gen, scope, u8::from(is_new_side), 0);
+                    let tex = texture_cache.get_or_insert(key, || {
+                        let name = format!("cg_bin_{diff_gen}_{scope:?}_{is_new_side}");
                         ctx.load_texture(
                             name,
                             (*img.color_image).clone(),
                             egui::TextureOptions::LINEAR,
                         )
-                    })
-                    .clone();
-                let max_w = ui.available_width().max(40.0);
-                let max_h = (ui.available_height() - 6.0).clamp(60.0, 360.0);
-                let src_sz = tex.size_vec2();
-                let scale = (max_w / src_sz.x.max(1.0))
-                    .min(max_h / src_sz.y.max(1.0))
-                    .min(1.0);
-                let draw_sz = src_sz * scale;
-                let (img_rect, _) = ui.allocate_exact_size(draw_sz, egui::Sense::hover());
-                paint_alpha_checkerboard(ui, img_rect, palette);
-                ui.painter_at(img_rect).image(
-                    tex.id(),
-                    img_rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-                ui.painter().rect_stroke(
-                    img_rect,
-                    CornerRadius::ZERO,
-                    Stroke::new(1.0, border_col),
-                    StrokeKind::Inside,
-                );
-            } else if side.hex_lines.is_empty() {
-                ui.label(
-                    RichText::new(tr.diff_no_preview_available)
-                        .size(11.0)
-                        .color(to_color32(palette.text_muted)),
-                );
-            } else {
-                let scroll_h = (ui.available_height() - 4.0).max(60.0);
-                egui::ScrollArea::both()
-                    .id_salt(("bin_hex_scroll", is_new_side, diff_gen, is_commit_diff))
-                    .max_height(scroll_h)
-                    .auto_shrink([false, false])
-                    .show_rows(ui, 16.0, side.hex_lines.len(), |ui, row_range| {
-                        for idx in row_range {
-                            ui.label(
-                                RichText::new(&side.hex_lines[idx])
-                                    .monospace()
-                                    .size(10.5)
-                                    .color(to_color32(palette.text_primary)),
-                            );
-                        }
                     });
-            }
+                    let max_w = inner_w.max(24.0);
+                    let max_h = (ui.available_height() - 6.0).clamp(60.0, 360.0);
+                    let src_sz = tex.size_vec2();
+                    let scale = (max_w / src_sz.x.max(1.0))
+                        .min(max_h / src_sz.y.max(1.0))
+                        .min(1.0);
+                    let draw_sz = src_sz * scale;
+                    let (img_rect, _) = ui.allocate_exact_size(draw_sz, egui::Sense::hover());
+                    paint_alpha_checkerboard(ui, img_rect, palette);
+                    ui.painter_at(img_rect).image(
+                        tex.id(),
+                        img_rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    ui.painter().rect_stroke(
+                        img_rect,
+                        CornerRadius::ZERO,
+                        Stroke::new(1.0, border_col),
+                        StrokeKind::Inside,
+                    );
+                } else if side.hex_lines.is_empty() {
+                    ui.label(
+                        RichText::new(tr.diff_no_preview_available)
+                            .size(11.0)
+                            .color(to_color32(palette.text_muted)),
+                    );
+                } else {
+                    let scroll_h = (ui.available_height() - 4.0).max(60.0);
+                    egui::ScrollArea::both()
+                        .id_salt(("bin_hex_scroll", is_new_side, diff_gen, scope))
+                        .max_width(inner_w)
+                        .max_height(scroll_h)
+                        .auto_shrink([false, false])
+                        .show_rows(ui, 16.0, side.hex_lines.len(), |ui, row_range| {
+                            for idx in row_range {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&side.hex_lines[idx])
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(to_color32(palette.text_primary)),
+                                    )
+                                    .extend(),
+                                );
+                            }
+                        });
+                }
+            });
         });
 }
 
-fn paint_alpha_checkerboard(ui: &egui::Ui, rect: Rect, palette: &ThemePalette) {
+pub(crate) fn paint_alpha_checkerboard(ui: &egui::Ui, rect: Rect, palette: &ThemePalette) {
     let safe = rect.intersect(ui.clip_rect());
     if safe.width() <= 1.0 || safe.height() <= 1.0 {
         return;

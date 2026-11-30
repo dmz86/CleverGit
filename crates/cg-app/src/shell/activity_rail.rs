@@ -188,8 +188,10 @@ impl CleverGitApp {
                     let lbl = localized_language_pref_label(lang_pref, tr);
                     if ui.selectable_label(selected, lbl).clicked() {
                         self.config.language = lang_pref;
-                        self.save_config_async();
                         let resolved = self.config.language.resolve();
+                        self.parity
+                            .refresh_spell_checker(&self.config.spell_check, resolved);
+                        self.save_config_async();
                         self.modals.status_toast = format!(
                             "{}: {} [{}]",
                             tr.rail_language,

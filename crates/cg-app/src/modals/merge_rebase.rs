@@ -3,6 +3,7 @@ use cg_git::{InteractiveRebaseAction, MergeOptions, RebaseOptions};
 use eframe::egui::{self, Align, Layout, RichText, Vec2};
 
 use crate::app::CleverGitApp;
+use crate::modals::{DetachedDialogSpec, dialog_frame_colors, show_detached_dialog};
 use crate::theme::to_color32;
 use crate::worker::{LocalGitOp, MutationPostHint};
 
@@ -32,13 +33,23 @@ impl CleverGitApp {
         let mut open = self.modals.workflows.merge.open;
         let mut execute_merge = false;
         let mut cancel_merge = false;
+        let colors = dialog_frame_colors(&self.palette);
 
-        egui::Window::new(tr.dlg_merge_title)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(430.0)
-            .open(&mut open)
-            .show(ctx, |ui| {
+        show_detached_dialog(
+            ctx,
+            colors,
+            DetachedDialogSpec {
+                id: "cg_merge_options_modal",
+                title: tr.dlg_merge_title,
+                default_size: [460.0, 340.0],
+                min_size: [380.0, 280.0],
+                embedded_max_size: None,
+                resizable: true,
+                show_close_x: true,
+            },
+            &mut open,
+            |_vp_ctx, ui| {
+                self.render_modal_inline_error_strip(ui);
                 let st = &mut self.modals.workflows.merge;
                 ui.label(RichText::new(tr.dlg_merge_target).strong());
                 ui.horizontal(|ui| {
@@ -100,7 +111,8 @@ impl CleverGitApp {
                         }
                     });
                 });
-            });
+            },
+        );
 
         if cancel_merge || !open {
             self.modals.workflows.merge.open = false;
@@ -148,13 +160,23 @@ impl CleverGitApp {
         let mut open = self.modals.workflows.rebase.open;
         let mut execute_rebase = false;
         let mut cancel_rebase = false;
+        let colors = dialog_frame_colors(&self.palette);
 
-        egui::Window::new(tr.dlg_rebase_title)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(430.0)
-            .open(&mut open)
-            .show(ctx, |ui| {
+        show_detached_dialog(
+            ctx,
+            colors,
+            DetachedDialogSpec {
+                id: "cg_rebase_options_modal",
+                title: tr.dlg_rebase_title,
+                default_size: [460.0, 290.0],
+                min_size: [380.0, 240.0],
+                embedded_max_size: None,
+                resizable: true,
+                show_close_x: true,
+            },
+            &mut open,
+            |_vp_ctx, ui| {
+                self.render_modal_inline_error_strip(ui);
                 let st = &mut self.modals.workflows.rebase;
                 ui.label(RichText::new(tr.dlg_rebase_onto).strong());
                 ui.horizontal(|ui| {
@@ -202,7 +224,8 @@ impl CleverGitApp {
                         }
                     });
                 });
-            });
+            },
+        );
 
         if cancel_rebase || !open {
             self.modals.workflows.rebase.open = false;
@@ -244,13 +267,23 @@ impl CleverGitApp {
         let mut reload_base: Option<String> = None;
         let mut start_rebase = false;
         let mut cancel_rebase = false;
+        let colors = dialog_frame_colors(&self.palette);
 
-        egui::Window::new(tr.dlg_irebase_title)
-            .collapsible(false)
-            .resizable(true)
-            .default_size([740.0, 480.0])
-            .open(&mut open)
-            .show(ctx, |ui| {
+        show_detached_dialog(
+            ctx,
+            colors,
+            DetachedDialogSpec {
+                id: "cg_interactive_rebase_modal",
+                title: tr.dlg_irebase_title,
+                default_size: [760.0, 500.0],
+                min_size: [540.0, 320.0],
+                embedded_max_size: None,
+                resizable: true,
+                show_close_x: true,
+            },
+            &mut open,
+            |_vp_ctx, ui| {
+                self.render_modal_inline_error_strip(ui);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(tr.dlg_irebase_base).strong());
                     ui.add(
@@ -289,7 +322,8 @@ impl CleverGitApp {
                         }
                     });
                 });
-            });
+            },
+        );
 
         if cancel_rebase || !open {
             self.modals.workflows.interactive_rebase.open = false;

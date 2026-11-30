@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use cg_core::ThemePalette;
@@ -7,9 +6,11 @@ use eframe::egui::{self, FontId, text::LayoutJob};
 
 use crate::syntax::{SyntaxLanguage, guides::paint_indent_guides};
 use crate::theme::to_color32;
-use crate::widgets::binary_preview::{BinaryPairPreview, build_binary_pair_preview};
+use crate::widgets::binary_preview::{BinaryPairPreview, build_binary_pair_preview, is_svg_path};
+use crate::widgets::image_diff::{BinaryPreviewScope, ImageDiffTextureCache};
 
 pub(crate) use super::caches_filters::*;
+pub(crate) use super::caches_repo_rows::CachedSidebarRepoRows;
 pub(crate) use super::caches_rows::*;
 pub(crate) use super::caches_syntax::*;
 
@@ -64,7 +65,7 @@ impl DiffPairMeta {
         new: &FileContent,
     ) -> Self {
         let mut meta = Self::from_contents(old, new);
-        if meta.any_binary() {
+        if meta.any_binary() || is_svg_path(path) {
             meta.binary_preview = Some(build_binary_pair_preview(path, Some(old), Some(new)));
         }
         meta
@@ -103,7 +104,7 @@ pub(crate) struct CgUiCaches {
     pub(crate) deepgit_blame_metrics: CachedBlameMetrics,
 
     pub(crate) syntax_jobs: SyntaxLayoutJobCache,
-    pub(crate) binary_textures: HashMap<(u64, bool, bool), egui::TextureHandle>,
+    pub(crate) binary_textures: ImageDiffTextureCache,
 }
 
 impl Default for CgUiCaches {
@@ -127,7 +128,7 @@ impl Default for CgUiCaches {
             deepgit_origin_heights: CachedOriginHeights::default(),
             deepgit_blame_metrics: CachedBlameMetrics::default(),
             syntax_jobs: SyntaxLayoutJobCache::with_capacity(512),
-            binary_textures: HashMap::new(),
+            binary_textures: ImageDiffTextureCache::default(),
         }
     }
 }
@@ -140,15 +141,13 @@ impl CgUiCaches {
     pub(crate) fn bump_diff(&mut self) {
         self.diff_generation = self.diff_generation.wrapping_add(1);
         self.syntax_jobs.invalidate_all();
-        self.binary_textures
-            .retain(|&(_, is_commit, _), _| is_commit);
+        self.binary_textures.evict_scope(BinaryPreviewScope::WorkingTree);
     }
 
     pub(crate) fn bump_commit_diff(&mut self) {
         self.commit_diff_generation = self.commit_diff_generation.wrapping_add(1);
         self.syntax_jobs.invalidate_all();
-        self.binary_textures
-            .retain(|&(_, is_commit, _), _| !is_commit);
+        self.binary_textures.evict_scope(BinaryPreviewScope::CommitDiff);
     }
 
     pub(crate) fn bump_deepgit(&mut self) {

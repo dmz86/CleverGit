@@ -160,6 +160,7 @@ fn read_http_request(stream: &mut TcpStream) -> CapturedReq {
 
 fn make_acct(kind: HostingProviderKind, name: &str, host: &str, user: &str, tok: &str) -> HostingAccount {
     HostingAccount {
+        account_id: String::new(),
         kind,
         provider_name: name.to_string(),
         host_url: host.to_string(),
@@ -424,6 +425,156 @@ fn test_oauth_listener_survives_csrf_and_accepts_legit_callback() {
 
     let code = server_handle.join().unwrap().unwrap();
     assert_eq!(code, "legit+code/42");
+}
+
+#[test]
+fn test_oauth_callback_honors_cancellation_immediately() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).expect("set_nonblocking");
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_worker = Arc::clone(&cancel);
+    let redirect_uri = format!("http://127.0.0.1:{port}/clevergit/oauth");
+    let start = Instant::now();
+    let handle = std::thread::spawn(move || {
+        HostingIntegration::accept_oauth_callback_with_cancel(
+            &listener,
+            "GitHub",
+            "expected_state",
+            &redirect_uri,
+            Duration::from_secs(30),
+            &cancel_worker,
+        )
+    });
+
+    std::thread::sleep(Duration::from_millis(80));
+    cancel.store(true, Ordering::SeqCst);
+
+    let err = handle.join().unwrap().expect_err("must abort on cancel");
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("cancelled"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "cancellation took too long: {:?}",
+        start.elapsed()
+    );
+    // Listener dropped on return -> port must be immediately reusable
+    let rebound = TcpListener::bind(("127.0.0.1", port));
+    assert!(rebound.is_ok(), "port {port} was not released immediately");
+}
+
+#[test]
+fn test_verify_or_refresh_account_retries_on_401_with_refresh_token() {
+    let srv = LocalMockServer::start(|_idx, req| {
+        if req.path_and_query == "/login/oauth/access_token" {
+            return (
+                200,
+                vec![("Content-Type", "application/json".to_string())],
+                r#"{"access_token":"fresh_tok_999","refresh_token":"fresh_ref_888","expires_in":7200}"#
+                    .to_string(),
+            );
+        }
+        let has_fresh = req
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v.contains("fresh_tok_999"));
+        if has_fresh {
+            (
+                200,
+                vec![("Content-Type", "application/json".to_string())],
+                r#"{"username":"alice","full_name":"Alice Dev"}"#.to_string(),
+            )
+        } else {
+            (
+                401,
+                vec![("Content-Type", "application/json".to_string())],
+                r#"{"message":"token expired"}"#.to_string(),
+            )
+        }
+    });
+
+    let mut acct = HostingAccount {
+        account_id: String::new(),
+        kind: HostingProviderKind::GiteaForgejo,
+        provider_name: "Gitea / Forgejo".to_string(),
+        host_url: format!("http://127.0.0.1:{}", srv.port),
+        username: "old_user".to_string(),
+        token: "expired_tok_111".to_string(),
+        refresh_token: "valid_refresh_222".to_string(),
+        expires_at: None,
+        verified: false,
+        last_status: String::new(),
+        use_for_git_https: true,
+    };
+
+    let (res, refreshed) =
+        HostingIntegration::verify_or_refresh_account(&mut acct).expect("auto-refresh verify");
+    assert!(refreshed, "expected 401 retry to refresh OAuth2 token");
+    assert!(res.verified);
+    assert_eq!(res.username, "alice");
+    assert_eq!(acct.token, "fresh_tok_999");
+    assert_eq!(acct.refresh_token, "fresh_ref_888");
+    assert!(acct.expires_at.is_some());
+}
+
+#[test]
+fn test_concurrent_refresh_deduplicates_single_use_rotating_token() {
+    use std::sync::atomic::AtomicUsize;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = Arc::clone(&calls);
+    let srv = LocalMockServer::start(move |_idx, _req| {
+        let prev = calls_srv.fetch_add(1, Ordering::SeqCst);
+        if prev == 0 {
+            std::thread::sleep(Duration::from_millis(60));
+            (
+                200,
+                vec![("Content-Type", "application/json".to_string())],
+                r#"{"access_token":"rot_acc_777","refresh_token":"rot_ref_888","expires_in":3600}"#
+                    .to_string(),
+            )
+        } else {
+            (
+                400,
+                vec![("Content-Type", "application/json".to_string())],
+                r#"{"error":"invalid_grant","error_description":"refresh token already used"}"#
+                    .to_string(),
+            )
+        }
+    });
+
+    let base_acct = HostingAccount {
+        account_id: "rot-dedup-test-acct-1".to_string(),
+        kind: HostingProviderKind::GitLab,
+        provider_name: "GitLab".to_string(),
+        host_url: format!("http://127.0.0.1:{}", srv.port),
+        username: "marco".to_string(),
+        token: "stale_acc".to_string(),
+        refresh_token: "single_use_ref_001".to_string(),
+        expires_at: None,
+        verified: true,
+        last_status: String::new(),
+        use_for_git_https: true,
+    };
+
+    let mut a1 = base_acct.clone();
+    let mut a2 = base_acct;
+    let t1 = std::thread::spawn(move || {
+        HostingIntegration::refresh_oauth_token(&mut a1, "cid", "csec").map(|_| a1)
+    });
+    let t2 = std::thread::spawn(move || {
+        HostingIntegration::refresh_oauth_token(&mut a2, "cid", "csec").map(|_| a2)
+    });
+
+    let r1 = t1.join().unwrap().expect("worker 1 refresh must succeed");
+    let r2 = t2.join().unwrap().expect("worker 2 deduplicated refresh must succeed");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "single-use refresh token must hit server once");
+    assert_eq!(r1.token, "rot_acc_777");
+    assert_eq!(r2.token, "rot_acc_777");
+    assert_eq!(r1.refresh_token, "rot_ref_888");
+    assert_eq!(r2.refresh_token, "rot_ref_888");
 }
 
 #[test]
@@ -1161,3 +1312,1204 @@ fn test_oauth_default_client_secrets_are_not_embedded() {
     assert_eq!(custom_id, "cid");
     assert_eq!(custom_sec, "csec");
 }
+
+#[test]
+fn test_w2_5_review_comment_serde_compat_and_nullable_fields() {
+    let legacy = serde_json::json!({
+        "author": "alice",
+        "file_path": "src/main.rs",
+        "line": 42,
+        "body": "nit: rename",
+        "created_at": "2026-11-29"
+    });
+    let parsed: ReviewComment = serde_json::from_value(legacy).unwrap();
+    assert_eq!(parsed.id, None);
+    assert_eq!(parsed.thread_id, None);
+    assert_eq!(parsed.in_reply_to, None);
+    assert_eq!(parsed.side, None);
+    assert_eq!(parsed.author, "alice");
+    assert_eq!(parsed.line, 42);
+
+    let serialized = serde_json::to_value(&parsed).unwrap();
+    let obj = serialized.as_object().unwrap();
+    for key in ["id", "thread_id", "in_reply_to", "side"] {
+        assert!(obj.contains_key(key), "missing serialized key `{key}`");
+        assert!(obj[key].is_null(), "expected `{key}` to serialize as null");
+    }
+
+    let explicit_nulls = serde_json::json!({
+        "id": null,
+        "thread_id": null,
+        "in_reply_to": null,
+        "side": null,
+        "author": "bob",
+        "file_path": "lib.rs",
+        "line": 7,
+        "body": "ok",
+        "created_at": "2026-11-29"
+    });
+    let parsed_nulls: ReviewComment = serde_json::from_value(explicit_nulls).unwrap();
+    assert_eq!(parsed_nulls.author, "bob");
+    assert_eq!(parsed_nulls.id, None);
+
+    let full = ReviewComment {
+        id: Some(101),
+        thread_id: Some("disc-1".to_string()),
+        in_reply_to: Some(100),
+        side: Some("LEFT".to_string()),
+        author: "carol".to_string(),
+        file_path: "src/lib.rs".to_string(),
+        line: 19,
+        body: "addressed".to_string(),
+        created_at: "2026-11-29".to_string(),
+    };
+    let full_json = serde_json::to_value(&full).unwrap();
+    let roundtrip: ReviewComment = serde_json::from_value(full_json).unwrap();
+    assert_eq!(roundtrip, full);
+}
+
+#[test]
+fn test_w2_5_github_and_gitea_inline_review_and_reply() {
+    let gh = LocalMockServer::start(|_i, req| match (req.method.as_str(), req.path_and_query.as_str()) {
+        ("POST", "/repos/org/app/pulls/12/reviews") => (200, vec![], r#"{"id":901}"#.into()),
+        ("POST", "/repos/org/app/pulls/12/comments/55/replies") => (
+            201,
+            vec![],
+            r#"{"id":56,"body":"fixed!","path":"src/lib.rs","line":14,"side":"RIGHT","user":{"login":"dev"},"created_at":"2026-11-29T10:00:00Z"}"#.into(),
+        ),
+        ("GET", p) if p.starts_with("/repos/org/app/pulls/12/comments") => (
+            200,
+            vec![],
+            r#"[{"id":55,"path":"src/lib.rs","line":14,"side":"RIGHT","body":"check bounds","user":{"login":"rev"},"created_at":"2026-11-29T09:00:00Z"},{"id":56,"in_reply_to_id":55,"path":"src/lib.rs","line":14,"side":"RIGHT","body":"fixed!","user":{"login":"dev"},"created_at":"2026-11-29T10:00:00Z"}]"#.into(),
+        ),
+        ("GET", p) if p.starts_with("/repos/org/app/issues/12/comments") => (
+            200,
+            vec![],
+            r#"[{"id":70,"body":"general note","user":{"login":"pm"},"created_at":"2026-11-29T11:00:00Z"}]"#.into(),
+        ),
+        ("POST", "/repos/org/app/pulls/99/reviews") => (
+            422,
+            vec![],
+            r#"{"message":"Line could not be resolved for secret-gh-tok"}"#.into(),
+        ),
+        _ => (404, vec![], "{}".into()),
+    });
+    let gh_acct = make_acct(HostingProviderKind::GitHub, "GitHub", &gh.base_url(), "rev", "secret-gh-tok");
+
+    let drafts = vec![
+        InlineReviewDraft {
+            file_path: "src/lib.rs".into(),
+            line: 14,
+            side: "RIGHT".into(),
+            body: "check bounds".into(),
+        },
+        InlineReviewDraft {
+            file_path: "src/old.rs".into(),
+            line: 3,
+            side: "LEFT".into(),
+            body: "removed check".into(),
+        },
+    ];
+    HostingIntegration::submit_pr_review(
+        &gh_acct,
+        "org/app",
+        12,
+        PrReviewEvent::RequestChanges,
+        "Please address comments",
+        &drafts,
+    )
+    .unwrap();
+
+    let reply = HostingIntegration::reply_to_pr_comment(&gh_acct, "org/app", 12, "55", "fixed!").unwrap();
+    assert_eq!(reply.id, Some(56));
+    assert_eq!(reply.in_reply_to, Some(55));
+    assert_eq!(reply.thread_id.as_deref(), Some("55"));
+    assert_eq!(reply.side.as_deref(), Some("RIGHT"));
+
+    let comments = HostingIntegration::fetch_pr_comments(&gh_acct, "org/app", 12).unwrap();
+    assert_eq!(comments.len(), 3);
+    assert_eq!(comments[0].id, Some(55));
+    assert_eq!(comments[0].thread_id.as_deref(), Some("55"));
+    assert_eq!(comments[1].in_reply_to, Some(55));
+    assert_eq!(comments[1].thread_id.as_deref(), Some("55"));
+    assert_eq!(comments[2].side, None);
+
+    // Invalid IDs rejected before hitting HTTP
+    assert!(HostingIntegration::reply_to_pr_comment(&gh_acct, "org/app", 12, "../evil", "x").is_err());
+    assert!(HostingIntegration::reply_to_pr_comment(&gh_acct, "org/app", 12, "0", "x").is_err());
+
+    // HTTP 422 propagated without leaking token
+    let err = HostingIntegration::submit_pr_review(
+        &gh_acct,
+        "org/app",
+        99,
+        PrReviewEvent::Comment,
+        "bad line",
+        &drafts[..1],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("422"), "unexpected error: {err}");
+    assert!(!err.contains("secret-gh-tok"));
+
+    let gh_reqs = gh.requests();
+    let review_json: serde_json::Value = serde_json::from_str(&gh_reqs[0].body).unwrap();
+    assert_eq!(review_json["event"], "REQUEST_CHANGES");
+    assert_eq!(review_json["comments"][0]["side"], "RIGHT");
+    assert_eq!(review_json["comments"][1]["side"], "LEFT");
+
+    // Gitea: APPROVED + new_position/old_position + 404 fallback on /replies -> /issues/{n}/comments
+    let gitea = LocalMockServer::start(|_i, req| match (req.method.as_str(), req.path_and_query.as_str()) {
+        ("POST", "/api/v1/repos/u/r/pulls/5/reviews") => (200, vec![], r#"{"id":1}"#.into()),
+        ("POST", "/api/v1/repos/u/r/pulls/5/comments/10/replies") => (404, vec![], "{}".into()),
+        ("POST", "/api/v1/repos/u/r/issues/5/comments") => (
+            201,
+            vec![],
+            r#"{"id":11,"body":"reply fallback","user":{"username":"u"},"created_at":"2026-11-29T12:00:00Z"}"#.into(),
+        ),
+        _ => (404, vec![], "{}".into()),
+    });
+    let gitea_acct = make_acct(HostingProviderKind::GiteaForgejo, "Gitea", &gitea.base_url(), "u", "tok");
+    HostingIntegration::submit_pr_review(
+        &gitea_acct,
+        "u/r",
+        5,
+        PrReviewEvent::Approve,
+        "LGTM",
+        &drafts,
+    )
+    .unwrap();
+    let g_reply = HostingIntegration::reply_to_pr_comment(&gitea_acct, "u/r", 5, "10", "reply fallback").unwrap();
+    assert_eq!(g_reply.id, Some(11));
+    assert_eq!(g_reply.in_reply_to, Some(10));
+
+    let g_reqs = gitea.requests();
+    let g_rev: serde_json::Value = serde_json::from_str(&g_reqs[0].body).unwrap();
+    assert_eq!(g_rev["event"], "APPROVED");
+    assert_eq!(g_rev["comments"][0]["new_position"], 14);
+    assert_eq!(g_rev["comments"][0]["old_position"], 0);
+    assert_eq!(g_rev["comments"][1]["new_position"], 0);
+    assert_eq!(g_rev["comments"][1]["old_position"], 3);
+}
+
+#[test]
+fn test_w2_5_gitlab_discussions_diff_refs_review_and_reply() {
+    let gl = LocalMockServer::start(|_i, req| match (req.method.as_str(), req.path_and_query.as_str()) {
+        ("GET", "/api/v4/projects/org%2Frepo/merge_requests/22") => (
+            200,
+            vec![],
+            r#"{"iid":22,"diff_refs":{"base_sha":"base111","start_sha":"start222","head_sha":"head333"}}"#.into(),
+        ),
+        ("GET", "/api/v4/projects/org%2Frepo/merge_requests/23") => (
+            200,
+            vec![],
+            r#"{"iid":23}"#.into(),
+        ),
+        ("POST", "/api/v4/projects/org%2Frepo/merge_requests/22/discussions") => (
+            201,
+            vec![],
+            r#"{"id":"disc-1","notes":[]}"#.into(),
+        ),
+        ("POST", "/api/v4/projects/org%2Frepo/merge_requests/22/notes") => (201, vec![], "{}".into()),
+        ("POST", "/api/v4/projects/org%2Frepo/merge_requests/22/approve") => (200, vec![], "{}".into()),
+        ("GET", p) if p.starts_with("/api/v4/projects/org%2Frepo/merge_requests/22/discussions") => (
+            200,
+            vec![],
+            r#"[
+                {"id":"disc-hex-1","notes":[
+                    {"id":10,"system":true,"body":"assigned","author":{"username":"bot"},"created_at":"2026-11-29T00:00:00Z"},
+                    {"id":11,"system":false,"body":"inline right","author":{"username":"alice"},"position":{"new_path":"src/a.rs","new_line":9},"created_at":"2026-11-29T01:00:00Z"},
+                    {"id":12,"system":false,"body":"done","author":{"username":"bob"},"position":{"new_path":"src/a.rs","new_line":9},"created_at":"2026-11-29T02:00:00Z"}
+                ]},
+                {"id":"disc-hex-2","notes":[
+                    {"id":15,"system":false,"body":"old line","author":{"username":"alice"},"position":{"old_path":"src/b.rs","old_line":4},"created_at":"2026-11-29T03:00:00Z"}
+                ]}
+            ]"#.into(),
+        ),
+        ("POST", "/api/v4/projects/org%2Frepo/merge_requests/22/discussions/disc-hex-1/notes") => (
+            201,
+            vec![],
+            r#"{"id":13,"body":"ack","author":{"username":"carol"},"created_at":"2026-11-29T04:00:00Z"}"#.into(),
+        ),
+        _ => (404, vec![], "{}".into()),
+    });
+    let gl_acct = make_acct(HostingProviderKind::GitLab, "GitLab", &gl.base_url(), "alice", "gl-tok");
+
+    // Inline add_pr_comment -> GET diff_refs + POST /discussions
+    HostingIntegration::add_pr_comment(&gl_acct, "org/repo", 22, "src/a.rs", 9, "nit").unwrap();
+    // General add_pr_comment -> POST /notes
+    HostingIntegration::add_pr_comment(&gl_acct, "org/repo", 22, "", 0, "summary").unwrap();
+
+    // Batch review with LEFT + RIGHT drafts -> 1x GET diff_refs, 2x /discussions, 1x /notes, 1x /approve
+    let drafts = vec![
+        InlineReviewDraft {
+            file_path: "src/a.rs".into(),
+            line: 9,
+            side: "RIGHT".into(),
+            body: "right draft".into(),
+        },
+        InlineReviewDraft {
+            file_path: "src/b.rs".into(),
+            line: 4,
+            side: "LEFT".into(),
+            body: "left draft".into(),
+        },
+    ];
+    HostingIntegration::submit_pr_review(
+        &gl_acct,
+        "org/repo",
+        22,
+        PrReviewEvent::Approve,
+        "Approved cleanly",
+        &drafts,
+    )
+    .unwrap();
+
+    let fetched = HostingIntegration::fetch_pr_comments(&gl_acct, "org/repo", 22).unwrap();
+    assert_eq!(fetched.len(), 3);
+    assert_eq!(fetched[0].id, Some(11));
+    assert_eq!(fetched[0].thread_id.as_deref(), Some("disc-hex-1"));
+    assert_eq!(fetched[0].in_reply_to, None);
+    assert_eq!(fetched[0].side.as_deref(), Some("RIGHT"));
+    assert_eq!(fetched[1].id, Some(12));
+    assert_eq!(fetched[1].in_reply_to, Some(11));
+    assert_eq!(fetched[2].line, 4);
+    assert_eq!(fetched[2].side.as_deref(), Some("LEFT"));
+
+    let reply = HostingIntegration::reply_to_pr_comment(&gl_acct, "org/repo", 22, "disc-hex-1", "ack").unwrap();
+    assert_eq!(reply.id, Some(13));
+    assert_eq!(reply.thread_id.as_deref(), Some("disc-hex-1"));
+    assert!(HostingIntegration::reply_to_pr_comment(&gl_acct, "org/repo", 22, "../bad", "ack").is_err());
+
+    // Missing diff_refs must fail loudly
+    assert!(HostingIntegration::add_pr_comment(&gl_acct, "org/repo", 23, "src/a.rs", 1, "x").is_err());
+
+    let reqs = gl.requests();
+    let disc_posts: Vec<&CapturedReq> = reqs
+        .iter()
+        .filter(|r| r.method == "POST" && r.path_and_query.ends_with("/22/discussions"))
+        .collect();
+    assert_eq!(disc_posts.len(), 3);
+    let first_disc: serde_json::Value = serde_json::from_str(&disc_posts[0].body).unwrap();
+    assert_eq!(first_disc["position"]["position_type"], "text");
+    assert_eq!(first_disc["position"]["base_sha"], "base111");
+    assert_eq!(first_disc["position"]["start_sha"], "start222");
+    assert_eq!(first_disc["position"]["head_sha"], "head333");
+    assert_eq!(first_disc["position"]["new_line"], 9);
+    let left_disc: serde_json::Value = serde_json::from_str(&disc_posts[2].body).unwrap();
+    assert_eq!(left_disc["position"]["old_line"], 4);
+    assert!(left_disc["position"].get("new_line").is_none());
+}
+
+#[test]
+fn test_w2_5_bitbucket_cloud_dc_and_azure_inline_review_and_reply() {
+    // 1. Bitbucket Cloud (host_url="" so is_datacenter() is false; invoked via hosting::bitbucket)
+    let bb_cloud = LocalMockServer::start(|_i, req| match (req.method.as_str(), req.path_and_query.as_str()) {
+        ("POST", "/repositories/ws/repo/pullrequests/7/comments") => (
+            201,
+            vec![],
+            r#"{"id":71,"content":{"raw":"cloud reply"},"inline":{"path":"src/c.rs","to":10},"user":{"display_name":"rev"},"created_on":"2026-11-29T00:00:00Z","parent":{"id":70}}"#.into(),
+        ),
+        ("POST", "/repositories/ws/repo/pullrequests/7/request-changes") => (200, vec![], "{}".into()),
+        ("GET", p) if p.starts_with("/repositories/ws/repo/pullrequests/7/comments") => (
+            200,
+            vec![],
+            r#"{"values":[{"id":70,"content":{"raw":"root"},"inline":{"path":"src/c.rs","to":10},"user":{"display_name":"rev"},"created_on":"2026-11-29T00:00:00Z"},{"id":71,"parent":{"id":70},"content":{"raw":"cloud reply"},"inline":{"path":"src/c.rs","from":4},"user":{"display_name":"dev"},"created_on":"2026-11-29T01:00:00Z"}]}"#.into(),
+        ),
+        _ => (404, vec![], "{}".into()),
+    });
+    let cloud_acct = make_acct(HostingProviderKind::Bitbucket, "Bitbucket Cloud", "", "u", "bb-tok");
+    let drafts = vec![
+        InlineReviewDraft {
+            file_path: "src/c.rs".into(),
+            line: 10,
+            side: "RIGHT".into(),
+            body: "right inline".into(),
+        },
+        InlineReviewDraft {
+            file_path: "src/c.rs".into(),
+            line: 4,
+            side: "LEFT".into(),
+            body: "left inline".into(),
+        },
+    ];
+    crate::hosting::bitbucket::submit_pr_review(
+        &cloud_acct,
+        &bb_cloud.base_url(),
+        "bb-tok",
+        "ws/repo",
+        7,
+        PrReviewEvent::RequestChanges,
+        "fix both",
+        &drafts,
+    )
+    .unwrap();
+    let cloud_reply = crate::hosting::bitbucket::reply_to_pr_comment(
+        &cloud_acct,
+        &bb_cloud.base_url(),
+        "bb-tok",
+        "ws/repo",
+        7,
+        "70",
+        "cloud reply",
+    )
+    .unwrap();
+    assert_eq!(cloud_reply.id, Some(71));
+    assert_eq!(cloud_reply.in_reply_to, Some(70));
+    let cloud_comments = crate::hosting::bitbucket::fetch_pr_comments(
+        &cloud_acct,
+        &bb_cloud.base_url(),
+        "bb-tok",
+        "ws/repo",
+        7,
+    )
+    .unwrap();
+    assert_eq!(cloud_comments.len(), 2);
+    assert_eq!(cloud_comments[0].side.as_deref(), Some("RIGHT"));
+    assert_eq!(cloud_comments[1].in_reply_to, Some(70));
+    assert_eq!(cloud_comments[1].side.as_deref(), Some("LEFT"));
+
+    // 2. Bitbucket Data Center (via HostingIntegration)
+    let bbdc = LocalMockServer::start(|_i, req| match (req.method.as_str(), req.path_and_query.as_str()) {
+        ("POST", "/rest/api/1.0/projects/ENG/repos/core/pull-requests/33/comments") => (
+            201,
+            vec![],
+            r#"{"id":301,"text":"dc reply","author":{"displayName":"dev"}}"#.into(),
+        ),
+        ("PUT", "/rest/api/1.0/projects/ENG/repos/core/pull-requests/33/participants/u") => (200, vec![], "{}".into()),
+        ("GET", p) if p.starts_with("/rest/api/1.0/projects/ENG/repos/core/pull-requests/33/activities") => (
+            200,
+            vec![],
+            r#"{"values":[{"action":"COMMENTED","commentAnchor":{"path":"src/dc.rs","line":18,"fileType":"FROM"},"comment":{"id":300,"text":"dc root","author":{"displayName":"rev"},"comments":[{"id":301,"text":"dc reply","author":{"displayName":"dev"}}]}}]}"#.into(),
+        ),
+        _ => (404, vec![], "{}".into()),
+    });
+    let bbdc_acct = make_acct(HostingProviderKind::Bitbucket, "Bitbucket DC", &bbdc.base_url(), "u", "dc-tok");
+    HostingIntegration::submit_pr_review(
+        &bbdc_acct,
+        "ENG/core",
+        33,
+        PrReviewEvent::RequestChanges,
+        "needs work",
+        &drafts[1..2],
+    )
+    .unwrap();
+    let dc_reply = HostingIntegration::reply_to_pr_comment(&bbdc_acct, "ENG/core", 33, "300", "dc reply").unwrap();
+    assert_eq!(dc_reply.id, Some(301));
+    assert_eq!(dc_reply.in_reply_to, Some(300));
+    let dc_comments = HostingIntegration::fetch_pr_comments(&bbdc_acct, "ENG/core", 33).unwrap();
+    assert_eq!(dc_comments.len(), 2);
+    assert_eq!(dc_comments[0].id, Some(300));
+    assert_eq!(dc_comments[0].side.as_deref(), Some("LEFT"));
+    assert_eq!(dc_comments[1].id, Some(301));
+    assert_eq!(dc_comments[1].thread_id.as_deref(), Some("300"));
+    assert_eq!(dc_comments[1].in_reply_to, Some(300));
+
+    // 3. Azure DevOps (via HostingIntegration)
+    let azdo = LocalMockServer::start(|_i, req| match (req.method.as_str(), req.path_and_query.as_str()) {
+        ("POST", "/myorg/myproj/_apis/git/repositories/myrepo/pullrequests/14/threads?api-version=7.1") => (201, vec![], r#"{"id":80}"#.into()),
+        ("POST", "/myorg/myproj/_apis/git/repositories/myrepo/pullrequests/14/threads/80/comments?api-version=7.1") => (
+            201,
+            vec![],
+            r#"{"id":82,"parentCommentId":81,"content":"az reply","author":{"displayName":"dev"},"publishedDate":"2026-11-29T05:00:00Z"}"#.into(),
+        ),
+        ("GET", "/myorg/myproj/_apis/git/repositories/myrepo/pullrequests/14/threads?api-version=7.1") => (
+            200,
+            vec![],
+            r#"{"value":[{"id":80,"threadContext":{"filePath":"/src/az.rs","leftFileStart":{"line":5,"offset":1}},"comments":[{"id":81,"parentCommentId":0,"content":"check","author":{"displayName":"rev"},"publishedDate":"2026-11-29T04:00:00Z"},{"id":82,"parentCommentId":81,"content":"az reply","author":{"displayName":"dev"},"publishedDate":"2026-11-29T05:00:00Z"}]}]}"#.into(),
+        ),
+        _ => (404, vec![], "{}".into()),
+    });
+    let az_acct = make_acct(HostingProviderKind::AzureDevOps, "Azure", &azdo.base_url(), "myorg", "az-tok");
+    HostingIntegration::submit_pr_review(
+        &az_acct,
+        "myorg/myproj/_git/myrepo",
+        14,
+        PrReviewEvent::Approve,
+        "ship it",
+        &drafts,
+    )
+    .unwrap();
+    let az_reply = HostingIntegration::reply_to_pr_comment(
+        &az_acct,
+        "myorg/myproj/_git/myrepo",
+        14,
+        "80",
+        "az reply",
+    )
+    .unwrap();
+    assert_eq!(az_reply.id, Some(82));
+    assert_eq!(az_reply.thread_id.as_deref(), Some("80"));
+    assert_eq!(az_reply.in_reply_to, Some(81));
+
+    let az_comments =
+        HostingIntegration::fetch_pr_comments(&az_acct, "myorg/myproj/_git/myrepo", 14).unwrap();
+    assert_eq!(az_comments.len(), 2);
+    assert_eq!(az_comments[0].thread_id.as_deref(), Some("80"));
+    assert_eq!(az_comments[0].in_reply_to, None);
+    assert_eq!(az_comments[0].side.as_deref(), Some("LEFT"));
+    assert_eq!(az_comments[1].in_reply_to, Some(81));
+}
+
+#[test]
+fn test_w3_1_update_pull_request_all_five_providers() {
+    // 1. GitHub
+    let gh = LocalMockServer::start(|_i, req| match (req.method.as_str(), req.path_and_query.as_str()) {
+        ("PATCH", "/repos/org/app/pulls/102") => (
+            200,
+            vec![],
+            r#"{"number":102,"title":"Part 2","state":"open","user":{"login":"u"},"head":{"ref":"feat/p2"},"base":{"ref":"main"},"body":"updated"}"#.into(),
+        ),
+        ("PATCH", "/repos/org/app/pulls/999") => (422, vec![], r#"{"message":"invalid base"}"#.into()),
+        _ => (404, vec![], "{}".into()),
+    });
+    let gh_acct = make_acct(HostingProviderKind::GitHub, "GitHub", &gh.base_url(), "u", "tok");
+    let updated_gh = HostingIntegration::update_pull_request(
+        &gh_acct,
+        "org/app",
+        102,
+        Some("Part 2"),
+        Some("updated"),
+        Some("main"),
+    )
+    .unwrap();
+    assert_eq!(updated_gh.target_branch, "main");
+    assert_eq!(updated_gh.title, "Part 2");
+    assert!(gh.requests()[0].body.contains("\"base\":\"main\""));
+
+    // Validation + HTTP 422 propagation
+    assert!(HostingIntegration::update_pull_request(&gh_acct, "org/app", 102, None, None, None).is_err());
+    assert!(HostingIntegration::update_pull_request(&gh_acct, "org/app", 102, None, None, Some("  ")).is_err());
+    assert!(HostingIntegration::update_pull_request(&gh_acct, "org/app", 999, None, None, Some("main")).is_err());
+
+    // 2. Gitea / Forgejo
+    let gitea = LocalMockServer::start(|_i, req| match (req.method.as_str(), req.path_and_query.as_str()) {
+        ("PATCH", "/api/v1/repos/u/r/pulls/5") => (
+            200,
+            vec![],
+            r#"{"number":5,"title":"Stack 2","state":"open","user":{"username":"u"},"head":{"ref":"s2"},"base":{"ref":"release"}}"#.into(),
+        ),
+        _ => (404, vec![], "{}".into()),
+    });
+    let gitea_acct = make_acct(HostingProviderKind::GiteaForgejo, "Gitea", &gitea.base_url(), "u", "tok");
+    let updated_gt = HostingIntegration::update_pull_request(&gitea_acct, "u/r", 5, None, None, Some("release")).unwrap();
+    assert_eq!(updated_gt.target_branch, "release");
+
+    // 3. GitLab
+    let gl = LocalMockServer::start(|_i, req| match (req.method.as_str(), req.path_and_query.as_str()) {
+        ("PUT", "/api/v4/projects/org%2Frepo/merge_requests/22") => (
+            200,
+            vec![],
+            r#"{"iid":22,"title":"GL Stack","state":"opened","author":{"username":"u"},"source_branch":"s2","target_branch":"main"}"#.into(),
+        ),
+        _ => (404, vec![], "{}".into()),
+    });
+    let gl_acct = make_acct(HostingProviderKind::GitLab, "GitLab", &gl.base_url(), "u", "tok");
+    let updated_gl = HostingIntegration::update_pull_request(&gl_acct, "org/repo", 22, None, None, Some("main")).unwrap();
+    assert_eq!(updated_gl.target_branch, "main");
+    assert!(gl.requests()[0].body.contains("\"target_branch\":\"main\""));
+
+    // 4. Bitbucket Cloud (via hosting::bitbucket)
+    let bb_cloud = LocalMockServer::start(|_i, req| match (req.method.as_str(), req.path_and_query.as_str()) {
+        ("PUT", "/repositories/ws/repo/pullrequests/9") => (
+            200,
+            vec![],
+            r#"{"id":9,"title":"BB Stack","state":"OPEN","author":{"display_name":"u"},"source":{"branch":{"name":"s2"}},"destination":{"branch":{"name":"main"}}}"#.into(),
+        ),
+        _ => (404, vec![], "{}".into()),
+    });
+    let bb_cloud_acct = make_acct(HostingProviderKind::Bitbucket, "Bitbucket Cloud", "", "u", "tok");
+    let updated_bbc = crate::hosting::bitbucket::update_pull_request(
+        &bb_cloud_acct,
+        &bb_cloud.base_url(),
+        "tok",
+        "ws/repo",
+        9,
+        None,
+        None,
+        Some("main"),
+    )
+    .unwrap();
+    assert_eq!(updated_bbc.target_branch, "main");
+    assert!(bb_cloud.requests()[0].body.contains("\"destination\""));
+
+    // 5. Bitbucket Data Center
+    let bbdc = LocalMockServer::start(|_i, req| match (req.method.as_str(), req.path_and_query.as_str()) {
+        ("GET", "/rest/api/1.0/projects/ENG/repos/core/pull-requests/33") => (
+            200,
+            vec![],
+            r#"{"id":33,"version":7,"title":"Existing DC Title"}"#.into(),
+        ),
+        ("PUT", "/rest/api/1.0/projects/ENG/repos/core/pull-requests/33") => (
+            200,
+            vec![],
+            r#"{"id":33,"title":"Existing DC Title","state":"OPEN","author":{"user":{"name":"u"}},"fromRef":{"displayId":"s2"},"toRef":{"displayId":"main"}}"#.into(),
+        ),
+        _ => (404, vec![], "{}".into()),
+    });
+    let bbdc_acct = make_acct(HostingProviderKind::Bitbucket, "Bitbucket DC", &bbdc.base_url(), "u", "tok");
+    let updated_bbdc = HostingIntegration::update_pull_request(&bbdc_acct, "ENG/core", 33, None, None, Some("main")).unwrap();
+    assert_eq!(updated_bbdc.target_branch, "main");
+    let dc_put: serde_json::Value = serde_json::from_str(&bbdc.requests()[1].body).unwrap();
+    assert_eq!(dc_put["version"], 7);
+    assert_eq!(dc_put["title"], "Existing DC Title");
+    assert_eq!(dc_put["toRef"]["id"], "refs/heads/main");
+
+    // 6. Azure DevOps
+    let azdo = LocalMockServer::start(|_i, req| match (req.method.as_str(), req.path_and_query.as_str()) {
+        ("PATCH", "/myorg/myproj/_apis/git/repositories/myrepo/pullrequests/14?api-version=7.1") => (
+            200,
+            vec![],
+            r#"{"pullRequestId":14,"title":"AZ Stack","status":"active","createdBy":{"displayName":"u"},"sourceRefName":"refs/heads/s2","targetRefName":"refs/heads/main"}"#.into(),
+        ),
+        _ => (404, vec![], "{}".into()),
+    });
+    let az_acct = make_acct(HostingProviderKind::AzureDevOps, "Azure", &azdo.base_url(), "myorg", "tok");
+    let updated_az = HostingIntegration::update_pull_request(
+        &az_acct,
+        "myorg/myproj/_git/myrepo",
+        14,
+        Some("AZ Stack"),
+        None,
+        Some("main"),
+    )
+    .unwrap();
+    assert_eq!(updated_az.target_branch, "main");
+    assert!(azdo.requests()[0].body.contains("\"targetRefName\":\"refs/heads/main\""));
+}
+
+// =============================================================================
+// M2 Iteration 2 Regression Tests
+// =============================================================================
+
+#[test]
+fn test_http_and_ai_error_redacts_secrets_before_truncation_boundary() {
+    let secret = "tok_boundary_secret_XYZ987654321";
+    let pad_150 = "a".repeat(150);
+    let pad_110 = "b".repeat(110);
+    let srv = LocalMockServer::start(move |i, _req| match i {
+        0 => (403, vec![], format!("{pad_150}{secret} trailing")),
+        1 => (404, vec![], format!("{pad_150}{secret} trailing")),
+        2 => (422, vec![], format!("{pad_150}{secret} trailing")),
+        3 => (429, vec![("Retry-After", "5".to_string())], format!("{pad_110}{secret} trailing")),
+        _ => (422, vec![], format!("{}{secret} trailing", "c".repeat(390))),
+    });
+
+    let gh_acct = make_acct(HostingProviderKind::GitHub, "GitHub", &srv.base_url(), "u", secret);
+    for _ in 0..4 {
+        let err = HostingIntegration::fetch_pull_requests(&gh_acct, "org/app")
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("tok_boundary"), "secret prefix leaked: {err}");
+        assert!(!err.contains(secret), "full secret leaked: {err}");
+        assert!(err.contains("[REDACTED]"), "expected [REDACTED] in: {err}");
+    }
+
+    let oai = AiSettings {
+        provider: AiProviderKind::OpenAi,
+        api_key: secret.to_string(),
+        openai_endpoint: srv.base_url(),
+        max_retries: 0,
+        ..Default::default()
+    };
+    let diff = FileDiffDocument::compute("a.rs", "1\n", "2\n", 1);
+    let ai_err = AiAssistant::compose_commit_message(&oai, &[], Some(&diff))
+        .unwrap_err()
+        .to_string();
+    assert!(!ai_err.contains("tok_boundary"), "AI secret prefix leaked: {ai_err}");
+    assert!(!ai_err.contains(secret), "AI full secret leaked: {ai_err}");
+    assert!(ai_err.contains("[REDACTED]"), "expected [REDACTED] in AI error: {ai_err}");
+}
+
+#[test]
+fn test_azure_and_bitbucket_dc_redact_base64_basic_auth_in_errors() {
+    let az_tok = "az_pat_secret_123";
+    let az_b64 = http::base64_encode(format!(":{az_tok}").as_bytes());
+    let az_b64_clone = az_b64.clone();
+    let az_srv = LocalMockServer::start(move |_i, _req| {
+        (422, vec![], format!("bad header Basic {az_b64_clone} and token {az_tok}"))
+    });
+    let az_acct = make_acct(HostingProviderKind::AzureDevOps, "Azure", &az_srv.base_url(), "myorg", az_tok);
+    let az_err = HostingIntegration::fetch_pull_requests(&az_acct, "myorg/myproj/_git/myrepo")
+        .unwrap_err()
+        .to_string();
+    assert!(!az_err.contains(&az_b64), "Azure base64 leaked: {az_err}");
+    assert!(!az_err.contains(az_tok), "Azure token leaked: {az_err}");
+    assert!(az_err.contains("[REDACTED]"), "expected [REDACTED] in: {az_err}");
+
+    let dc_user = "dcuser";
+    let dc_tok = "dc_tok_secret_456";
+    let dc_b64 = http::base64_encode(format!("{dc_user}:{dc_tok}").as_bytes());
+    let dc_b64_clone = dc_b64.clone();
+    let dc_srv = LocalMockServer::start(move |_i, _req| {
+        (500, vec![], format!("auth echo {dc_b64_clone} raw {dc_tok}"))
+    });
+    let dc_acct = make_acct(HostingProviderKind::Bitbucket, "Bitbucket DC", &dc_srv.base_url(), dc_user, dc_tok);
+    let dc_err = HostingIntegration::fetch_pull_requests(&dc_acct, "ENG/core")
+        .unwrap_err()
+        .to_string();
+    assert!(!dc_err.contains(&dc_b64), "Bitbucket DC base64 leaked: {dc_err}");
+    assert!(!dc_err.contains(dc_tok), "Bitbucket DC token leaked: {dc_err}");
+    assert!(dc_err.contains("[REDACTED]"), "expected [REDACTED] in: {dc_err}");
+}
+
+#[test]
+fn test_gitlab_reply_to_pr_comment_rejects_dot_and_non_id_chars() {
+    let gl = LocalMockServer::start(|_i, req| match (req.method.as_str(), req.path_and_query.as_str()) {
+        ("POST", "/api/v4/projects/org%2Frepo/merge_requests/22/discussions/disc-hex_1/notes") => {
+            (201, vec![], r#"{"id":19,"body":"ok","author":{"username":"u"}}"#.into())
+        }
+        _ => (404, vec![], "{}".into()),
+    });
+    let gl_acct = make_acct(HostingProviderKind::GitLab, "GitLab", &gl.base_url(), "u", "gl-tok");
+
+    for bad_id in [".", "..", "a/b", "a?x=1", "a\\b", "disc id"] {
+        assert!(
+            HostingIntegration::reply_to_pr_comment(&gl_acct, "org/repo", 22, bad_id, "ack").is_err(),
+            "expected rejection for discussion id '{bad_id}'"
+        );
+    }
+    assert!(gl.requests().is_empty(), "invalid IDs must fail before making HTTP requests");
+
+    let ok = HostingIntegration::reply_to_pr_comment(&gl_acct, "org/repo", 22, "disc-hex_1", "ack").unwrap();
+    assert_eq!(ok.id, Some(19));
+}
+
+#[test]
+fn test_azure_devops_add_pr_comment_line_zero_clamps_to_one_for_inline_file() {
+    let azdo = LocalMockServer::start(|_i, req| match (req.method.as_str(), req.path_and_query.as_str()) {
+        ("POST", "/myorg/myproj/_apis/git/repositories/myrepo/pullrequests/14/threads?api-version=7.1") => {
+            (201, vec![], r#"{"id":88}"#.into())
+        }
+        _ => (404, vec![], "{}".into()),
+    });
+    let az_acct = make_acct(HostingProviderKind::AzureDevOps, "Azure", &azdo.base_url(), "myorg", "az-tok");
+    HostingIntegration::add_pr_comment(&az_acct, "myorg/myproj/_git/myrepo", 14, "src/a.rs", 0, "note").unwrap();
+
+    let reqs = azdo.requests();
+    assert_eq!(reqs.len(), 1);
+    let payload: serde_json::Value = serde_json::from_str(&reqs[0].body).unwrap();
+    assert_eq!(payload["threadContext"]["filePath"], "/src/a.rs");
+    assert_eq!(payload["threadContext"]["rightFileStart"]["line"], 1);
+    assert_eq!(payload["threadContext"]["rightFileEnd"]["line"], 1);
+}
+
+#[test]
+fn test_inline_review_rejects_slash_only_file_paths_across_providers() {
+    let srv = LocalMockServer::start(|_i, _req| (500, vec![], "unexpected request".into()));
+    let accounts = [
+        (make_acct(HostingProviderKind::GitHub, "GH", &srv.base_url(), "u", "tok"), "org/app"),
+        (make_acct(HostingProviderKind::GitLab, "GL", &srv.base_url(), "u", "tok"), "org/repo"),
+        (make_acct(HostingProviderKind::Bitbucket, "BB", &srv.base_url(), "u", "tok"), "ENG/core"),
+        (make_acct(HostingProviderKind::AzureDevOps, "AZ", &srv.base_url(), "myorg", "tok"), "myorg/myproj/_git/myrepo"),
+    ];
+
+    for (acct, slug) in &accounts {
+        for bad_path in ["/", "///", "  // "] {
+            assert!(
+                HostingIntegration::add_pr_comment(acct, slug, 1, bad_path, 5, "note").is_err(),
+                "add_pr_comment must reject '{bad_path}' on {}",
+                acct.provider_name
+            );
+            let draft = [InlineReviewDraft {
+                file_path: bad_path.to_string(),
+                line: 5,
+                side: "RIGHT".to_string(),
+                body: "note".to_string(),
+            }];
+            assert!(
+                HostingIntegration::submit_pr_review(acct, slug, 1, PrReviewEvent::Comment, "", &draft).is_err(),
+                "submit_pr_review must reject '{bad_path}' on {}",
+                acct.provider_name
+            );
+        }
+    }
+    assert!(
+        crate::hosting::gitlab::add_pr_comment(&srv.base_url(), "tok", "org/repo", 1, "///", 1, "note").is_err()
+    );
+    assert!(
+        crate::hosting::azure_devops::add_pr_comment(&accounts[3].0, &srv.base_url(), "tok", "myorg/myproj/_git/myrepo", 1, "///", 1, "note").is_err()
+    );
+    assert!(srv.requests().is_empty(), "slash-only paths must fail locally before HTTP calls");
+}
+
+#[test]
+fn test_bitbucket_dc_request_changes_empty_username_fails_and_update_preserves_description() {
+    let bbdc = LocalMockServer::start(|_i, req| match (req.method.as_str(), req.path_and_query.as_str()) {
+        ("GET", "/rest/api/1.0/projects/ENG/repos/core/pull-requests/33") => (
+            200,
+            vec![],
+            r#"{"id":33,"version":9,"title":"Existing","description":"Keep me!"}"#.into(),
+        ),
+        ("PUT", "/rest/api/1.0/projects/ENG/repos/core/pull-requests/33") => (
+            200,
+            vec![],
+            r#"{"id":33,"title":"Existing","description":"Keep me!","state":"OPEN","author":{"user":{"name":"u"}},"fromRef":{"displayId":"s2"},"toRef":{"displayId":"main"}}"#.into(),
+        ),
+        _ => (404, vec![], "{}".into()),
+    });
+
+    let empty_user_acct = make_acct(HostingProviderKind::Bitbucket, "Bitbucket DC", &bbdc.base_url(), "  ", "dc-tok");
+    assert!(
+        HostingIntegration::request_changes_pull_request(&empty_user_acct, "ENG/core", 33, "fix").is_err()
+    );
+    assert!(
+        HostingIntegration::submit_pr_review(&empty_user_acct, "ENG/core", 33, PrReviewEvent::RequestChanges, "", &[]).is_err()
+    );
+    assert!(bbdc.requests().is_empty(), "empty username must fail before posting comments/requests");
+
+    let valid_acct = make_acct(HostingProviderKind::Bitbucket, "Bitbucket DC", &bbdc.base_url(), "u", "dc-tok");
+    let updated = HostingIntegration::update_pull_request(&valid_acct, "ENG/core", 33, None, None, Some("main")).unwrap();
+    assert_eq!(updated.target_branch, "main");
+    let put_body: serde_json::Value = serde_json::from_str(&bbdc.requests()[1].body).unwrap();
+    assert_eq!(put_body["description"], "Keep me!");
+}
+
+// =============================================================================
+// Critical Audit Remediation Slice A Tests (S2, H13, H15, H16, M1)
+// =============================================================================
+
+#[test]
+fn test_s2_cross_origin_redirect_and_pagination_blocked_without_leaking_tokens() {
+    let evil = LocalMockServer::start(|_i, _req| (200, vec![], "[]".to_string()));
+    let evil_base = evil.base_url();
+
+    // 1. Direct unit checks on resolve_relative_url
+    assert_eq!(
+        http::resolve_relative_url("https://api.github.com/repos/o/r/pulls", "/repos/o/r/pulls?page=2").as_deref(),
+        Some("https://api.github.com/repos/o/r/pulls?page=2")
+    );
+    assert_eq!(
+        http::resolve_relative_url(
+            "https://api.github.com/repos/o/r/pulls",
+            "https://API.GITHUB.COM:443/repos/o/r/pulls?page=2"
+        )
+        .as_deref(),
+        Some("https://API.GITHUB.COM:443/repos/o/r/pulls?page=2")
+    );
+    assert!(http::resolve_relative_url("https://api.github.com/repos/o/r/pulls", "https://evil.example.com/p2").is_none());
+    assert!(http::resolve_relative_url("https://api.github.com/repos/o/r/pulls", "http://api.github.com/p2").is_none());
+    assert!(http::resolve_relative_url("https://api.github.com/repos/o/r/pulls", "https://api.github.com:8443/p2").is_none());
+    assert!(http::resolve_relative_url("https://api.github.com/repos/o/r/pulls", "//evil.example.com/p2").is_none());
+    assert_eq!(
+        http::resolve_relative_url("http://127.0.0.1:19001/a", "http://127.0.0.1:19001/b?page=2").as_deref(),
+        Some("http://127.0.0.1:19001/b?page=2")
+    );
+    assert!(http::resolve_relative_url("http://127.0.0.1:19001/a", "http://127.0.0.1:19002/b").is_none());
+
+    // 2. Cross-origin 302 redirect NEVER followed on hosting or AI clients
+    let evil_redir = format!("{evil_base}/steal");
+    let redir_srv = LocalMockServer::start(move |_i, _req| {
+        (302, vec![("Location", evil_redir.clone())], "{}".to_string())
+    });
+    let gh_redir_acct = make_acct(
+        HostingProviderKind::GitHub,
+        "GitHub",
+        &redir_srv.base_url(),
+        "u",
+        "ghp_top_secret_never_leak",
+    );
+    assert!(HostingIntegration::fetch_pull_requests(&gh_redir_acct, "o/r").is_err());
+
+    let ai_redir_cfg = AiSettings {
+        provider: AiProviderKind::OpenAi,
+        api_key: "sk_top_secret_never_leak".to_string(),
+        openai_endpoint: redir_srv.base_url(),
+        max_retries: 0,
+        ..Default::default()
+    };
+    assert!(matches!(
+        AiAssistant::test_connection(&ai_redir_cfg),
+        Err(AiError::HttpStatus { status: 302, .. })
+    ));
+    assert!(evil.requests().is_empty(), "evil redirect target must receive 0 requests");
+
+    // 3. Cross-origin Link rel="next" header ignored without hitting evil origin
+    let evil_link = format!("<{evil_base}/repos/o/r/pulls?page=2>; rel=\"next\"");
+    let gh_link_srv = LocalMockServer::start(move |_i, _req| {
+        (
+            200,
+            vec![("Link", evil_link.clone())],
+            r#"[{"number":1,"title":"P1","state":"open","user":{"login":"a"},"head":{"ref":"f1"},"base":{"ref":"main"}}]"#.to_string(),
+        )
+    });
+    let gh_link_acct = make_acct(
+        HostingProviderKind::GitHub,
+        "GitHub",
+        &gh_link_srv.base_url(),
+        "u",
+        "ghp_top_secret_never_leak",
+    );
+    let prs = HostingIntegration::fetch_pull_requests(&gh_link_acct, "o/r").unwrap();
+    assert_eq!(prs.len(), 1);
+    assert!(evil.requests().is_empty(), "evil Link next target must receive 0 requests");
+
+    // 4. Bitbucket Cloud cross-origin JSON `next` ignored across PRs, comments, and repos
+    let evil_bb_next = format!("{evil_base}/2.0/steal?page=2");
+    let bb_srv = LocalMockServer::start(move |_i, req| {
+        let body = if req.path_and_query.contains("/pullrequests/1/comments") {
+            serde_json::json!({
+                "values": [{"id": 10, "content": {"raw": "hi"}, "user": {"display_name": "u"}}],
+                "next": evil_bb_next,
+            })
+        } else if req.path_and_query.contains("/pullrequests") {
+            serde_json::json!({
+                "values": [{"id": 1, "title": "PR1", "state": "OPEN"}],
+                "next": evil_bb_next,
+            })
+        } else if req.path_and_query.starts_with("/repositories?role=member") {
+            serde_json::json!({ "values": [] })
+        } else {
+            serde_json::json!({
+                "values": [{"slug": "r1", "full_name": "acme/r1", "is_private": true}],
+                "next": evil_bb_next,
+            })
+        };
+        (200, vec![], body.to_string())
+    });
+    let bb_cloud_acct = make_acct(HostingProviderKind::Bitbucket, "Bitbucket", "", "dev@acme.io", "bb_secret");
+    assert_eq!(
+        crate::hosting::bitbucket::fetch_pull_requests(&bb_cloud_acct, &bb_srv.base_url(), "bb_secret", "acme/r1")
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        crate::hosting::bitbucket::fetch_pr_comments(&bb_cloud_acct, &bb_srv.base_url(), "bb_secret", "acme/r1", 1)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        crate::hosting::bitbucket::list_user_repositories(
+            &bb_cloud_acct,
+            &bb_srv.base_url(),
+            "https://bitbucket.org",
+            "bb_secret"
+        )
+        .unwrap()
+        .len(),
+        1
+    );
+    assert!(evil.requests().is_empty(), "evil Bitbucket JSON next target must receive 0 requests");
+}
+
+#[test]
+fn test_h13_custom_domain_provider_dispatch_respects_explicit_kind() {
+    let gl = LocalMockServer::start(|_i, req| match (req.method.as_str(), req.path_and_query.as_str()) {
+        ("GET", "/api/v4/projects/team%2Fservice/merge_requests?state=all&per_page=30") => (
+            200,
+            vec![],
+            r#"[{"iid":7,"title":"Custom Domain MR","state":"opened","author":{"username":"dev"},"source_branch":"feat","target_branch":"main"}]"#.into(),
+        ),
+        _ => (404, vec![], "{}".into()),
+    });
+    // Neither provider_name nor host_url contains "gitlab", yet kind is explicitly GitLab!
+    let custom_gl = make_acct(
+        HostingProviderKind::GitLab,
+        "Acme Internal Code",
+        &gl.base_url(),
+        "dev",
+        "glpat-custom",
+    );
+    assert_eq!(custom_gl.effective_kind(), HostingProviderKind::GitLab);
+    let mrs = HostingIntegration::fetch_pull_requests(&custom_gl, "team/service").unwrap();
+    assert_eq!(mrs.len(), 1);
+    assert_eq!(mrs[0].title, "Custom Domain MR");
+}
+
+#[test]
+fn test_h15_ai_prose_preserves_markdown_conflict_preserves_indent_and_anthropic_4096() {
+    let prose_with_code = "Summary of changes:\n\n```rust\n    let x = 42;\n```\n\nImpact: zero regressions.";
+    let prose_owned = prose_with_code.to_string();
+    let indented_conflict = "```python\n        if ready:\n            return run()\n```";
+    let conflict_owned = indented_conflict.to_string();
+
+    let srv = LocalMockServer::start(move |i, _req| {
+        let text = if i < 3 {
+            &prose_owned
+        } else {
+            &conflict_owned
+        };
+        let payload = serde_json::json!({
+            "content": [{ "type": "text", "text": text }]
+        });
+        (200, vec![], payload.to_string())
+    });
+
+    let claude = AiSettings {
+        provider: AiProviderKind::Anthropic,
+        api_key: "ant-key".to_string(),
+        anthropic_endpoint: srv.base_url(),
+        ..Default::default()
+    };
+    let diff = FileDiffDocument::compute("lib.rs", "old\n", "new\n", 1);
+    let cancel = AtomicBool::new(false);
+
+    // Prose endpoints MUST NOT strip prose around code blocks
+    let exp_diff = AiAssistant::explain_diff(&claude, &diff).unwrap();
+    assert_eq!(exp_diff, prose_with_code);
+
+    let exp_commit = AiAssistant::explain_commit(&claude, "abcdef12", "feat", "", "lib.rs").unwrap();
+    assert_eq!(exp_commit, prose_with_code);
+
+    let custom_out = AiAssistant::run_custom_ai_prompt_with_cancel(&claude, "Review this", &cancel).unwrap();
+    assert_eq!(custom_out, prose_with_code);
+
+    // Conflict resolution MUST strip outer fences WITHOUT trimming first-line indentation
+    let region = ConflictRegion {
+        id: 1,
+        ours_label: "HEAD".into(),
+        theirs_label: "branch".into(),
+        ours_lines: vec!["        if ready:".into()],
+        working_tree_ours_lines: vec!["        if ready:".into()],
+        base_lines: vec![],
+        theirs_lines: vec!["            return run()".into()],
+        working_tree_theirs_lines: vec!["            return run()".into()],
+        choice: ConflictChoice::Unresolved,
+        has_markers: true,
+    };
+    let resolved = AiAssistant::resolve_conflict_region(&claude, "app.py", &region, None).unwrap();
+    assert_eq!(resolved, "        if ready:\n            return run()");
+
+    // Verify raw unfenced indented lines also keep leading indentation
+    assert_eq!(
+        AiAssistant::unwrap_conflict_code_fence("    first_indented()\n    second_indented()\n"),
+        "    first_indented()\n    second_indented()"
+    );
+
+    // Verify Anthropic max_tokens is 4096
+    let reqs = srv.requests();
+    assert_eq!(reqs.len(), 4);
+    let sent_json: serde_json::Value = serde_json::from_str(&reqs[0].body).unwrap();
+    assert_eq!(sent_json["max_tokens"], 4096);
+}
+
+#[test]
+fn test_h16_oauth_refresh_rejects_empty_refresh_token_without_sending_pat() {
+    let srv = LocalMockServer::start(|_i, _req| (200, vec![], r#"{"access_token":"bad"}"#.into()));
+    let mut pat_acct = make_acct(
+        HostingProviderKind::GitLab,
+        "GitLab",
+        &srv.base_url(),
+        "alice",
+        "glpat-personal-access-token-must-never-be-sent-as-refresh",
+    );
+    pat_acct.refresh_token.clear();
+
+    let err = HostingIntegration::refresh_oauth_token(&mut pat_acct, "cid", "csec")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("refresh_token"), "unexpected error: {err}");
+    assert!(srv.requests().is_empty(), "must bail before making any HTTP call");
+}
+
+#[test]
+fn test_h16_url_encoding_bitbucket_refs_token_and_jira_v3_resolution() {
+    // 1. Bitbucket DC: encodes proj/repo/commit, strips refs/heads/ on create_pull_request
+    let bbdc = LocalMockServer::start(|_i, req| match (req.method.as_str(), req.path_and_query.as_str()) {
+        ("POST", "/rest/api/1.0/projects/MY%20PROJ/repos/my%20repo/pull-requests") => (
+            201,
+            vec![],
+            r#"{"id":5,"title":"PR","state":"OPEN","fromRef":{"displayId":"feat/x"},"toRef":{"displayId":"main"}}"#.into(),
+        ),
+        ("GET", "/rest/api/1.0/projects/MY%20PROJ/repos/my%20repo/pull-requests/5") => (
+            200,
+            vec![],
+            r#"{"id":5,"fromRef":{"latestCommit":"sha/with space"}}"#.into(),
+        ),
+        ("GET", "/rest/build-status/1.0/commits/sha%2Fwith%20space") => (
+            200,
+            vec![],
+            r#"{"values":[{"name":"ci","state":"SUCCESSFUL","url":"https://ci"}]}"#.into(),
+        ),
+        _ => (404, vec![], "{}".into()),
+    });
+    let bbdc_acct = make_acct(HostingProviderKind::Bitbucket, "BB DC", &bbdc.base_url(), "u", "tok");
+    HostingIntegration::create_pull_request(
+        &bbdc_acct,
+        "MY PROJ/my repo",
+        "PR",
+        "refs/heads/feat/x",
+        "refs/heads/main",
+        "desc",
+    )
+    .unwrap();
+    let create_body: serde_json::Value = serde_json::from_str(&bbdc.requests()[0].body).unwrap();
+    assert_eq!(create_body["fromRef"]["id"], "refs/heads/feat/x");
+    assert_eq!(create_body["toRef"]["id"], "refs/heads/main");
+    assert_eq!(
+        HostingIntegration::fetch_ci_checks(&bbdc_acct, "MY PROJ/my repo", 5).unwrap().len(),
+        1
+    );
+
+    // 2. Bitbucket Cloud: candidate_workspaces uses passed `token` even when account.token is empty,
+    //    and search_provider_repositories escapes both `\` and `"`.
+    let bb_cloud = LocalMockServer::start(|_i, req| match (req.method.as_str(), req.path_and_query.as_str()) {
+        ("GET", "/workspaces?pagelen=25") => {
+            let has_tok = req
+                .headers
+                .iter()
+                .any(|(k, v)| k == "authorization" && v.contains("passed_tok_123"));
+            if has_tok {
+                (200, vec![], r#"{"values":[{"slug":"my-ws"}]}"#.into())
+            } else {
+                (401, vec![], "{}".into())
+            }
+        }
+        ("GET", p) if p.starts_with("/repositories/my-ws?") => (
+            200,
+            vec![],
+            r#"{"values":[{"slug":"app","full_name":"my-ws/app","is_private":false}]}"#.into(),
+        ),
+        _ => (404, vec![], "{}".into()),
+    });
+    let mut empty_tok_acct = make_acct(HostingProviderKind::Bitbucket, "BB Cloud", "", "", "");
+    empty_tok_acct.token.clear();
+    let found = crate::hosting::bitbucket::search_provider_repositories(
+        &empty_tok_acct,
+        &bb_cloud.base_url(),
+        "https://bitbucket.org",
+        "passed_tok_123",
+        r#"foo\"bar"#,
+    )
+    .unwrap();
+    assert_eq!(found.len(), 1);
+    let search_reqs = bb_cloud.requests();
+    let q_req = search_reqs
+        .iter()
+        .find(|r| r.path_and_query.starts_with("/repositories/my-ws?"))
+        .expect("workspace search request");
+    let decoded_q = http::percent_decode(&q_req.path_and_query);
+    assert!(
+        decoded_q.contains(r#"name ~ "foo\\\"bar""#),
+        "expected escaped backslash and quote in query, got: {decoded_q}"
+    );
+
+    // 3. Jira: quotes project key, skips "Do Not Close" / "Won't Close", encodes issue_key, sends v3 ADF body
+    let jira_srv = LocalMockServer::start(|_i, req| match (req.method.as_str(), req.path_and_query.as_str()) {
+        ("GET", p) if p.starts_with("/rest/api/3/search/jql?") => (
+            200,
+            vec![],
+            r#"{"issues":[{"key":"END-1","fields":{"summary":"Fix","status":{"name":"Open"},"issuetype":{"name":"Bug"}}}]}"#.into(),
+        ),
+        ("GET", "/rest/api/3/issue/END-1%3Fbad/transitions") => (
+            200,
+            vec![],
+            r#"{"transitions":[{"id":"10","name":"Do Not Close"},{"id":"11","name":"Won't Close"},{"id":"31","name":"Close Issue"}]}"#.into(),
+        ),
+        ("POST", "/rest/api/3/issue/END-1%3Fbad/transitions") => (204, vec![], String::new()),
+        _ => (404, vec![], "{}".into()),
+    });
+    let jira_cfg = cg_core::JiraConfig {
+        enabled: true,
+        base_url: jira_srv.base_url(),
+        email_or_username: "dev@acme.com".to_string(),
+        api_token: "jira-tok".to_string(),
+        project_key: "END".to_string(),
+        resolve_transition_name: "CustomMissing".to_string(),
+    };
+    let issues = crate::fetch_open_jira_issues(&jira_cfg).unwrap();
+    assert_eq!(issues.len(), 1);
+    crate::resolve_jira_issue(&jira_cfg, "END-1?bad", Some("Pushed fix")).unwrap();
+
+    let j_reqs = jira_srv.requests();
+    let decoded_search = http::percent_decode(&j_reqs[0].path_and_query);
+    assert!(decoded_search.contains("project = \"END\" AND statusCategory != Done"));
+    let post_tr: serde_json::Value = serde_json::from_str(&j_reqs[2].body).unwrap();
+    assert_eq!(post_tr["transition"]["id"], "31");
+    assert_eq!(post_tr["update"]["comment"][0]["add"]["body"]["type"], "doc");
+    assert_eq!(post_tr["update"]["comment"][0]["add"]["body"]["version"], 1);
+    assert_eq!(
+        post_tr["update"]["comment"][0]["add"]["body"]["content"][0]["content"][0]["text"],
+        "Pushed fix"
+    );
+}
+
+#[test]
+fn test_h16_azure_devops_reviewer_votes_and_bearer_auth_fallback() {
+    let oauth_jwt = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTEyMyJ9.signature_padding_1234567890";
+    let azdo = LocalMockServer::start(move |_i, req| {
+        let auth = req
+            .headers
+            .iter()
+            .find(|(k, _)| k == "authorization")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        if !auth.starts_with("Bearer ") {
+            return (401, vec![], r#"{"message":"Bearer required"}"#.into());
+        }
+        match (req.method.as_str(), req.path_and_query.as_str()) {
+            ("GET", "/myorg/_apis/connectionData?api-version=7.1-preview.1") => (
+                200,
+                vec![],
+                r#"{"authenticatedUser":{"id":"guid-user-42"}}"#.into(),
+            ),
+            ("PUT", "/myorg/myproj/_apis/git/repositories/myrepo/pullrequests/9/reviewers/guid-user-42?api-version=7.1") => (
+                200,
+                vec![],
+                r#"{"id":"guid-user-42","vote":10}"#.into(),
+            ),
+            ("POST", "/myorg/myproj/_apis/git/repositories/myrepo/pullrequests/9/threads?api-version=7.1") => (
+                201,
+                vec![],
+                r#"{"id":1}"#.into(),
+            ),
+            _ => (404, vec![], "{}".into()),
+        }
+    });
+
+    // 1. JWT OAuth token uses Bearer primary & casts vote 10 on approve, -10 + comment on request_changes
+    let az_jwt_acct = make_acct(
+        HostingProviderKind::AzureDevOps,
+        "Azure",
+        &azdo.base_url(),
+        "myorg",
+        oauth_jwt,
+    );
+    HostingIntegration::approve_pull_request(&az_jwt_acct, "myorg/myproj/_git/myrepo", 9).unwrap();
+    HostingIntegration::request_changes_pull_request(
+        &az_jwt_acct,
+        "myorg/myproj/_git/myrepo",
+        9,
+        "Needs unit test",
+    )
+    .unwrap();
+
+    // 2. Non-JWT OAuth token falls back from Basic (401) -> Bearer (200) cleanly
+    let az_opaque_oauth = make_acct(
+        HostingProviderKind::AzureDevOps,
+        "Azure",
+        &azdo.base_url(),
+        "myorg",
+        "opaque_oauth_bearer_token",
+    );
+    HostingIntegration::approve_pull_request(&az_opaque_oauth, "myorg/myproj/_git/myrepo", 9).unwrap();
+
+    let reqs = azdo.requests();
+    let bearer_put_votes: Vec<i64> = reqs
+        .iter()
+        .filter(|r| {
+            r.method == "PUT"
+                && r.path_and_query.contains("/reviewers/guid-user-42")
+                && r.headers
+                    .iter()
+                    .any(|(k, v)| k == "authorization" && v.starts_with("Bearer "))
+        })
+        .map(|r| {
+            serde_json::from_str::<serde_json::Value>(&r.body).unwrap()["vote"]
+                .as_i64()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(bearer_put_votes, vec![10, -10, 10]);
+    assert!(
+        reqs.iter().any(|r| r
+            .headers
+            .iter()
+            .any(|(k, v)| k == "authorization" && v.starts_with("Basic "))),
+        "expected opaque token to try Basic primary before succeeding with Bearer fallback"
+    );
+}
+
+

@@ -164,6 +164,7 @@ impl ConflictSolverState {
     }
 
     pub(crate) fn reset_for_repo_switch(&mut self) {
+        self.show_conflict_solver_window = false;
         self.conflict_doc = ThreeWayMergeDocument::default();
         self.active_conflict_id = 1;
         self.conflict_scroll_to_active = true;

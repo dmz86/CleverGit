@@ -657,3 +657,210 @@ pub fn make_hosting_account(
     acct
 }
 
+pub struct GuiCliCaptureResult {
+    pub screenshot_path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub non_uniform_pixels: bool,
+    pub stderr: String,
+    pub cmdline_seen: Option<String>,
+    pub x11_window_info: String,
+    pub config_json_after: Option<String>,
+}
+
+fn shell_single_quote(raw: &str) -> String {
+    let mut quoted = String::with_capacity(raw.len() + 2);
+    quoted.push('\'');
+    for ch in raw.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\"'\"'");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
+/// Launch `clevergit` headless under `xvfb-run` with explicit CLI arguments and optional
+/// working directory, capturing X11 window title info (`xwininfo`/`xprop`), screenshot PNG,
+/// stderr, `/proc/<pid>/cmdline`, and the resulting `config.json`.
+pub fn run_headless_gui_with_cli_args(
+    args: &[&str],
+    working_dir: Option<&Path>,
+    width: u32,
+    height: u32,
+    initial_config_json: Option<&str>,
+) -> Result<GuiCliCaptureResult> {
+    let bin = ensure_clevergit_binary()?;
+    let temp = TempDir::new()?;
+    let home = temp.path().join("home");
+    let xdg = temp.path().join("xdg");
+    let app_cfg_dir = xdg.join("clevergit");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&app_cfg_dir)?;
+
+    let cfg_path = app_cfg_dir.join("config.json");
+    if let Some(raw_json) = initial_config_json {
+        fs::write(&cfg_path, raw_json)?;
+    }
+
+    let screenshot_path = temp.path().join(format!("gui_cli_{width}x{height}.png"));
+    let stderr_log = temp.path().join("stderr.log");
+    let cmdline_log = temp.path().join("cmdline.txt");
+    let xwin_log = temp.path().join("xwininfo.txt");
+
+    let quoted_args: String = args
+        .iter()
+        .map(|a| shell_single_quote(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cd_stmt = match working_dir {
+        Some(wd) => format!("cd {}", shell_single_quote(&wd.to_string_lossy())),
+        None => String::new(),
+    };
+
+    let script = format!(
+        r#"
+set -e
+{cd_stmt}
+{bin_q} {quoted_args} 2>{stderr_q} &
+APP_PID=$!
+sleep 2.2
+if ! kill -0 "$APP_PID" 2>/dev/null; then
+  echo "CLEVERGIT_EXITED_EARLY" >> {stderr_q}
+  wait "$APP_PID" || true
+  exit 1
+fi
+if [ -r "/proc/$APP_PID/cmdline" ]; then
+  tr '\0' ' ' < "/proc/$APP_PID/cmdline" > {cmdline_q} || true
+fi
+if command -v xwininfo >/dev/null 2>&1; then
+  xwininfo -root -tree > {xwin_q} 2>&1 || true
+fi
+if command -v xprop >/dev/null 2>&1; then
+  for wid in $(grep -oE '0x[0-9a-f]+' {xwin_q} 2>/dev/null | head -n 8); do
+    xprop -id "$wid" _NET_WM_NAME WM_NAME >> {xwin_q} 2>&1 || true
+  done
+fi
+import -window root {shot_q} || true
+kill -TERM "$APP_PID" 2>/dev/null || true
+sleep 0.3
+kill -KILL "$APP_PID" 2>/dev/null || true
+wait "$APP_PID" 2>/dev/null || true
+"#,
+        cd_stmt = cd_stmt,
+        bin_q = shell_single_quote(&bin.to_string_lossy()),
+        quoted_args = quoted_args,
+        stderr_q = shell_single_quote(&stderr_log.to_string_lossy()),
+        cmdline_q = shell_single_quote(&cmdline_log.to_string_lossy()),
+        xwin_q = shell_single_quote(&xwin_log.to_string_lossy()),
+        shot_q = shell_single_quote(&screenshot_path.to_string_lossy()),
+    );
+
+    let screen_arg = format!("-screen 0 {width}x{height}x24");
+    let output = Command::new("xvfb-run")
+        .args(["-a", "-s", &screen_arg, "bash", "-c", &script])
+        .env_remove("WAYLAND_DISPLAY")
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("WINIT_UNIX_BACKEND", "x11")
+        .env("LIBGL_ALWAYS_SOFTWARE", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .context("launch xvfb-run for CLI args test")?;
+
+    let stderr_content = fs::read_to_string(&stderr_log).unwrap_or_default();
+    let xvfb_err = String::from_utf8_lossy(&output.stderr);
+    let combined_stderr = format!("{stderr_content}\n{xvfb_err}");
+
+    if !output.status.success() || combined_stderr.contains("CLEVERGIT_EXITED_EARLY") {
+        bail!(
+            "clevergit exited abnormally under Xvfb ({width}x{height}):\n{combined_stderr}"
+        );
+    }
+
+    if !screenshot_path.is_file() {
+        bail!("screenshot was not captured at {}", screenshot_path.display());
+    }
+
+    let decoder = png::Decoder::new(fs::File::open(&screenshot_path)?);
+    let mut reader = decoder.read_info()?;
+    let mut buf = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf)?;
+    let sample_step = (buf.len() / 2000).max(4);
+    let first_px = buf.get(0..3).unwrap_or(&[0, 0, 0]);
+    let mut distinct_pixels = false;
+    for chunk in buf.chunks(sample_step) {
+        if chunk.len() >= 3 && &chunk[0..3] != first_px {
+            distinct_pixels = true;
+            break;
+        }
+    }
+
+    let persist_dir = project_root().join("target").join("e2e-screenshots");
+    fs::create_dir_all(&persist_dir)?;
+    let persisted = persist_dir.join(format!("gui_cli_{width}x{height}.png"));
+    fs::copy(&screenshot_path, &persisted)?;
+
+    let cmdline_seen = fs::read_to_string(&cmdline_log).ok();
+    let x11_window_info = fs::read_to_string(&xwin_log).unwrap_or_default();
+    let config_json_after = fs::read_to_string(&cfg_path).ok();
+    Ok(GuiCliCaptureResult {
+        screenshot_path: persisted,
+        width: info.width,
+        height: info.height,
+        non_uniform_pixels: distinct_pixels,
+        stderr: combined_stderr,
+        cmdline_seen,
+        x11_window_info,
+        config_json_after,
+    })
+}
+
+/// Read all `.rs` files under a directory into `(PathBuf, String)` pairs.
+pub fn read_rs_sources(dir: &Path) -> Result<Vec<(PathBuf, String)>> {
+    let files = collect_rs_files(dir)?;
+    let mut out = Vec::with_capacity(files.len());
+    for path in files {
+        let content = fs::read_to_string(&path)
+            .with_context(|| format!("read Rust source {}", path.display()))?;
+        out.push((path, content));
+    }
+    Ok(out)
+}
+
+/// Concatenate all `.rs` sources under `crates/<crate_name>/src`.
+pub fn read_crate_rs_combined(crate_name: &str) -> Result<String> {
+    let sources = read_rs_sources(&crates_dir().join(crate_name).join("src"))?;
+    Ok(sources
+        .into_iter()
+        .map(|(_, s)| s)
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+/// Encode an RGBA PNG buffer of `width x height` pixels using the provided pixel generator.
+pub fn make_rgba_png_bytes<F>(width: u32, height: u32, pixel_fn: F) -> Result<Vec<u8>>
+where
+    F: Fn(u32, u32) -> [u8; 4],
+{
+    let mut buf = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut buf, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header()?;
+        let mut data = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                data.extend_from_slice(&pixel_fn(x, y));
+            }
+        }
+        writer.write_image_data(&data)?;
+    }
+    Ok(buf)
+}
+
+

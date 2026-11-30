@@ -148,6 +148,7 @@ fn test_t5_repro_stale_ai_diff_explained_overwrites_other_file() {
         JobSlot::AiOp,
         JobOutput::AiDiffExplained {
             file_path: "a.rs".to_string(),
+            for_hosting_pr: false,
             result: Ok("stale explanation for a.rs".to_string()),
             provider_label: "mock".to_string(),
             model: "mock-1".to_string(),

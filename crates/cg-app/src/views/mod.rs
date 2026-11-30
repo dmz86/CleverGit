@@ -6,4 +6,5 @@ pub(crate) mod hosting_prs;
 pub(crate) mod log_graph;
 pub(crate) mod sidebar;
 pub(crate) mod standard_window;
+pub(crate) mod welcome;
 pub(crate) mod workspace;

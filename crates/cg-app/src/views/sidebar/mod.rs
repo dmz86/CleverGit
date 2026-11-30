@@ -1,4 +1,5 @@
 pub(crate) mod branches_tree;
+pub(crate) mod repo_groups;
 
 use std::path::PathBuf;
 
@@ -7,11 +8,9 @@ use cg_providers::AiAssistant;
 use eframe::egui::{self, Align, CornerRadius, FontFamily, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
 use crate::app::CleverGitApp;
-use crate::icons::{UtilityIconKind, paint_chevron, paint_folder_icon, paint_repo_icon, paint_utility_icon};
-use crate::shell::shortcuts::format_primary_shortcut;
+use crate::icons::{paint_chevron, paint_folder_icon};
+use crate::shell::os_actions::OsQuickAction;
 use crate::state::LeftBottomTab;
-use crate::state::caches::SidebarRepoRow;
-use crate::theme::fonts::{measure_text_width, truncate_text_to_width};
 use crate::theme::palette::{dock_header_bg, panel_border_color};
 use crate::theme::to_color32;
 use crate::widgets::splitter::{interact_and_paint_splitter, measure_button_width};
@@ -19,6 +18,45 @@ use crate::widgets::{apply_accessible_button, paint_clipped_text, paint_focus_ri
 use crate::worker::{LocalGitOp, MutationPostHint};
 
 impl CleverGitApp {
+    pub(crate) fn remove_repository_from_workspace(
+        &mut self,
+        ctx: &egui::Context,
+        target: &std::path::Path,
+    ) {
+        let same = |p: &std::path::Path| {
+            crate::state::caches_repo_rows::paths_refer_to_same_repo(p, target)
+        };
+        self.config.repositories.retain(|r| !same(&r.path));
+        self.config.open_repo_tabs.retain(|p| !same(p));
+        self.layout_state.expanded_repos.retain(|p| !same(p));
+        self.parity.tab_snapshots.retain(|p, _| !same(p));
+        let was_active = self.config.active_repo_path.as_deref().is_some_and(same);
+        if was_active {
+            let next_repo = self
+                .config
+                .open_repo_tabs
+                .first()
+                .cloned()
+                .or_else(|| self.config.repositories.first().map(|r| r.path.clone()));
+            if let Some(next) = next_repo {
+                self.switch_active_repo(ctx, next);
+            } else {
+                self.config.active_repo_path = None;
+                self.snapshot.files.clear();
+                self.snapshot.commits.clear();
+                self.snapshot.branches_local.clear();
+                self.snapshot.branches_remote.clear();
+                self.snapshot.head_branch.clear();
+                self.snapshot.head_oid.clear();
+                self.selection.clear_selected_diff();
+                self.caches.bump_snapshot();
+                self.caches.bump_diff();
+            }
+        }
+        self.caches.bump_snapshot();
+        self.save_config_async();
+    }
+
     pub(crate) fn render_left_sidebar_in_rect(&mut self, ui: &mut egui::Ui, sidebar_rect: Rect) {
         let tr = self.config.i18n();
         let splitter_h = 6.0;
@@ -38,7 +76,7 @@ impl CleverGitApp {
             Vec2::new(sidebar_rect.width(), bot_h),
         );
 
-        self.render_repositories_pane(ui, top_rect, top_h, tr);
+        self.render_repositories_pane(ui, top_rect, tr);
 
         let dy = interact_and_paint_splitter(
             ui,
@@ -60,7 +98,6 @@ impl CleverGitApp {
         &mut self,
         ui: &mut egui::Ui,
         top_rect: Rect,
-        top_h: f32,
         tr: &'static I18n,
     ) {
         let border_col = panel_border_color(&self.palette);
@@ -79,339 +116,199 @@ impl CleverGitApp {
                 ui.set_max_size(top_rect.size());
                 ui.vertical(|ui| {
                     self.render_repositories_header(ui, top_rect.width(), header_bg, tr);
-                    self.render_repo_tree_rows(ui, top_h);
+                    self.render_repo_groups_action_bar(ui, top_rect.width(), tr);
+                    let remain_h = ui.available_height().max(32.0);
+                    self.render_repo_tree_rows(ui, remain_h);
                 });
             });
-    }
-
-    fn render_repositories_header(
-        &mut self,
-        ui: &mut egui::Ui,
-        pane_w: f32,
-        header_bg: egui::Color32,
-        tr: &'static I18n,
-    ) {
-        let clone_font = FontId::new(11.0, FontFamily::Proportional);
-        let clone_w = 18.0 + measure_text_width(ui, clone_font, tr.sb_clone_btn) + 8.0;
-        let plus_w = measure_button_width(ui, "+", None);
-        let right_w = clone_w + plus_w + 12.0;
-        let title_font = FontId::new(12.0, FontFamily::Proportional);
-        let title_max_w = (pane_w - 16.0 - right_w - 8.0).max(24.0);
-        let repo_title = truncate_text_to_width(ui, tr.dock_repositories, &title_font, title_max_w);
-
-        egui::Frame::NONE
-            .fill(header_bg)
-            .inner_margin(egui::Margin::symmetric(8, 4))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let lbl_resp = ui.label(
-                        RichText::new(&repo_title)
-                            .strong()
-                            .size(12.0)
-                            .color(to_color32(self.palette.text_primary)),
-                    );
-                    if repo_title != tr.dock_repositories {
-                        lbl_resp.on_hover_text(tr.dock_repositories);
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .small_button("+")
-                            .on_hover_text(tr.sb_open_add_repo)
-                            .clicked()
-                        {
-                            let c = ui.ctx().clone();
-                            self.spawn_pick_repo_folder(&c, false);
-                        }
-                        let font = FontId::new(11.0, FontFamily::Proportional);
-                        let lbl = tr.sb_clone_btn;
-                        let btn_w = 18.0 + measure_text_width(ui, font.clone(), lbl) + 8.0;
-                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(btn_w, 20.0), Sense::click());
-                        let bg = if resp.hovered() {
-                            to_color32(self.palette.hover_bg)
-                        } else {
-                            to_color32(self.palette.bg_elevated)
-                        };
-                        ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
-                        paint_utility_icon(
-                            ui.painter(),
-                            Pos2::new(rect.left() + 9.0, rect.center().y),
-                            11.0,
-                            UtilityIconKind::Download,
-                            to_color32(self.palette.accent),
-                            bg,
-                        );
-                        ui.painter().text(
-                            Pos2::new(rect.left() + 18.0, rect.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            lbl,
-                            font,
-                            to_color32(self.palette.text_primary),
-                        );
-                        let clone_tip = format!(
-                            "{} ({})",
-                            tr.clone_btn_clone_repo,
-                            format_primary_shortcut("Shift+O")
-                        );
-                        apply_accessible_button(&resp, &clone_tip, None, true);
-                        if resp.has_focus() {
-                            paint_focus_ring(ui, rect, CornerRadius::same(4), &self.palette);
-                        }
-                        if resp.on_hover_text(clone_tip).clicked() {
-                            let c = ui.ctx().clone();
-                            self.open_clone_wizard(&c);
-                        }
-                    });
-                });
-            });
-    }
-
-    fn render_repo_tree_rows(&mut self, ui: &mut egui::Ui, top_h: f32) {
-        let snap_gen = self.caches.snapshot_generation;
-        self.caches.sidebar_repo_rows.ensure_updated(
-            snap_gen,
-            &self.config.repositories,
-            self.config.active_repo_path.as_ref(),
-            &self.snapshot,
-            &self.layout_state.expanded_repos,
-            &self.layout_state.expanded_dirs,
-            self.layout_state.selected_directory.as_deref(),
-        );
-        let repo_row_count = self.caches.sidebar_repo_rows.rows.len();
-        let head_br = if self.snapshot.head_branch.is_empty() {
-            "HEAD".to_string()
-        } else {
-            self.snapshot.head_branch.clone()
-        };
-        let mut switch_to_repo: Option<PathBuf> = None;
-
-        egui::ScrollArea::vertical()
-            .id_salt("repos_and_dirs_scroll")
-            .max_height((top_h - 26.0).max(40.0))
-            .auto_shrink([false, false])
-            .show_rows(ui, 20.0, repo_row_count, |ui, row_range| {
-                for idx in row_range {
-                    let row = self.caches.sidebar_repo_rows.rows[idx].clone();
-                    match row {
-                        SidebarRepoRow::ActiveRepoRoot {
-                            repo_idx,
-                            is_expanded,
-                            is_selected,
-                        } => self.paint_active_repo_row(ui, repo_idx, is_expanded, is_selected, &head_br),
-                        SidebarRepoRow::Directory {
-                            rel_path,
-                            display_name,
-                            depth,
-                            is_dirty,
-                            has_children,
-                            is_expanded,
-                            is_selected,
-                        } => self.paint_repo_dir_row(
-                            ui,
-                            rel_path,
-                            &display_name,
-                            depth,
-                            is_dirty,
-                            has_children,
-                            is_expanded,
-                            is_selected,
-                        ),
-                        SidebarRepoRow::InactiveRepo { repo_idx } => {
-                            if let Some(p) = self.paint_inactive_repo_row(ui, repo_idx) {
-                                switch_to_repo = Some(p);
-                            }
-                        }
-                    }
-                }
-            });
-        if let Some(next_repo) = switch_to_repo {
-            self.switch_active_repo(ui.ctx(), next_repo);
-        }
-    }
-
-    fn paint_active_repo_row(
-        &mut self,
-        ui: &mut egui::Ui,
-        repo_idx: usize,
-        is_expanded: bool,
-        is_selected: bool,
-        head_br: &str,
-    ) {
-        let Some(entry) = self.config.repositories.get(repo_idx).cloned() else {
-            return;
-        };
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::click());
-        if is_selected {
-            ui.painter().rect_filled(
-                rect,
-                CornerRadius::same(3),
-                to_color32(self.palette.accent).gamma_multiply(0.22),
-            );
-        } else if resp.hovered() {
-            ui.painter().rect_filled(rect, CornerRadius::same(3), to_color32(self.palette.hover_bg));
-        }
-        let cy = rect.center().y;
-        paint_chevron(
-            ui.painter(),
-            Pos2::new(rect.left() + 10.0, cy),
-            is_expanded,
-            to_color32(self.palette.text_muted),
-        );
-        paint_repo_icon(
-            ui.painter(),
-            Pos2::new(rect.left() + 24.0, cy),
-            to_color32(self.palette.accent),
-        );
-        paint_clipped_text(
-            ui,
-            Rect::from_min_max(Pos2::new(rect.left() + 36.0, rect.top()), rect.max),
-            Pos2::new(rect.left() + 36.0, cy),
-            egui::Align2::LEFT_CENTER,
-            &format!("{} ({})", entry.name, head_br),
-            FontId::new(12.0, FontFamily::Proportional),
-            to_color32(self.palette.text_primary),
-        );
-
-        if resp
-            .clone()
-            .on_hover_text(entry.path.display().to_string())
-            .clicked()
-        {
-            let clicked_chevron = resp
-                .interact_pointer_pos()
-                .map(|p| p.x < rect.left() + 20.0)
-                .unwrap_or(false);
-            if clicked_chevron || is_selected {
-                if is_expanded {
-                    self.layout_state.expanded_repos.remove(&entry.path);
-                } else {
-                    self.layout_state.expanded_repos.insert(entry.path.clone());
-                }
-            }
-            self.layout_state.selected_directory = None;
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn paint_repo_dir_row(
+    pub(super) fn paint_repo_dir_row(
         &mut self,
         ui: &mut egui::Ui,
         rel_path: String,
         display_name: &str,
         depth: usize,
+        base_indent: f32,
         is_dirty: bool,
         has_children: bool,
         is_expanded: bool,
         is_selected: bool,
+        tr: &'static I18n,
+        pending_os_action: &mut Option<(PathBuf, Option<String>, OsQuickAction)>,
     ) {
-        let indent = 18.0 + (depth as f32) * 14.0;
-        let (f_rect, f_resp) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::click());
-        if is_selected {
-            ui.painter().rect_filled(
-                f_rect,
-                CornerRadius::same(3),
-                to_color32(self.palette.accent).gamma_multiply(0.22),
-            );
-        } else if f_resp.hovered() {
-            ui.painter().rect_filled(f_rect, CornerRadius::same(3), to_color32(self.palette.hover_bg));
-        }
+        let dir_id = egui::Id::new(("sb_dir_row", &rel_path));
+        ui.push_id(dir_id, |ui| {
+            let indent = base_indent + 18.0 + (depth as f32) * 14.0;
+            let (f_rect, f_resp) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::click());
+            if is_selected {
+                ui.painter().rect_filled(
+                    f_rect,
+                    CornerRadius::same(3),
+                    to_color32(self.palette.accent).gamma_multiply(0.22),
+                );
+            } else if f_resp.hovered() {
+                ui.painter().rect_filled(
+                    f_rect,
+                    CornerRadius::same(3),
+                    to_color32(self.palette.hover_bg),
+                );
+            }
 
-        let f_cy = f_rect.center().y;
-        let chev_x = f_rect.left() + indent;
-        if has_children {
-            paint_chevron(
-                ui.painter(),
-                Pos2::new(chev_x, f_cy),
-                is_expanded,
-                to_color32(self.palette.text_muted),
-            );
-        }
-        let folder_col = if is_dirty {
-            to_color32(self.palette.accent_amber)
-        } else {
-            to_color32(self.palette.text_muted)
-        };
-        paint_folder_icon(
-            ui.painter(),
-            Pos2::new(chev_x + 13.0, f_cy),
-            is_expanded && has_children,
-            is_dirty,
-            folder_col,
-            to_color32(self.palette.accent_amber),
-        );
-        let text_x = chev_x + 24.0;
-        paint_clipped_text(
-            ui,
-            Rect::from_min_max(Pos2::new(text_x, f_rect.top()), f_rect.max),
-            Pos2::new(text_x, f_cy),
-            egui::Align2::LEFT_CENTER,
-            display_name,
-            FontId::new(12.0, FontFamily::Proportional),
-            if is_dirty {
+            let f_cy = f_rect.center().y;
+            let chev_x = f_rect.left() + indent;
+            if has_children {
+                paint_chevron(
+                    ui.painter(),
+                    Pos2::new(chev_x, f_cy),
+                    is_expanded,
+                    to_color32(self.palette.text_muted),
+                );
+            }
+            let folder_col = if is_dirty {
                 to_color32(self.palette.accent_amber)
             } else {
-                to_color32(self.palette.text_primary)
-            },
-        );
-
-        if f_resp.clone().on_hover_text(&rel_path).clicked() {
-            let clicked_arrow = f_resp
-                .interact_pointer_pos()
-                .map(|p| p.x < chev_x + 8.0)
-                .unwrap_or(false);
-            if has_children && (clicked_arrow || is_selected) {
-                if is_expanded {
-                    self.layout_state.expanded_dirs.remove(&rel_path);
+                to_color32(self.palette.text_muted)
+            };
+            paint_folder_icon(
+                ui.painter(),
+                Pos2::new(chev_x + 13.0, f_cy),
+                is_expanded && has_children,
+                is_dirty,
+                folder_col,
+                to_color32(self.palette.accent_amber),
+            );
+            let text_x = chev_x + 24.0;
+            paint_clipped_text(
+                ui,
+                Rect::from_min_max(Pos2::new(text_x, f_rect.top()), f_rect.max),
+                Pos2::new(text_x, f_cy),
+                egui::Align2::LEFT_CENTER,
+                display_name,
+                FontId::new(12.0, FontFamily::Proportional),
+                if is_dirty {
+                    to_color32(self.palette.accent_amber)
                 } else {
+                    to_color32(self.palette.text_primary)
+                },
+            );
+
+            let f_resp = f_resp.on_hover_text(&rel_path);
+            self.handle_repo_dir_context_menu(&f_resp, &rel_path, tr, pending_os_action);
+            if f_resp.clicked() {
+                let clicked_arrow = f_resp
+                    .interact_pointer_pos()
+                    .map(|p| p.x < chev_x + 8.0)
+                    .unwrap_or(false);
+                if has_children && (clicked_arrow || is_selected) {
+                    if is_expanded {
+                        self.layout_state.expanded_dirs.remove(&rel_path);
+                    } else {
+                        self.layout_state.expanded_dirs.insert(rel_path.clone());
+                    }
+                } else if has_children && !is_expanded {
                     self.layout_state.expanded_dirs.insert(rel_path.clone());
                 }
-            } else if has_children && !is_expanded {
-                self.layout_state.expanded_dirs.insert(rel_path.clone());
-            }
 
-            if !clicked_arrow {
-                if is_selected && !has_children {
-                    self.layout_state.selected_directory = None;
-                } else {
-                    self.layout_state.selected_directory = Some(rel_path);
+                if !clicked_arrow {
+                    if is_selected && !has_children {
+                        self.layout_state.selected_directory = None;
+                    } else {
+                        self.layout_state.selected_directory = Some(rel_path);
+                    }
                 }
             }
-        }
+        });
     }
 
-    fn paint_inactive_repo_row(&self, ui: &mut egui::Ui, repo_idx: usize) -> Option<PathBuf> {
-        let entry = self.config.repositories.get(repo_idx)?;
-        let (r_rect, r_resp) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::click());
-        if r_resp.hovered() {
-            ui.painter().rect_filled(r_rect, CornerRadius::same(3), to_color32(self.palette.hover_bg));
-        }
-        let r_cy = r_rect.center().y;
-        paint_chevron(
-            ui.painter(),
-            Pos2::new(r_rect.left() + 10.0, r_cy),
-            false,
-            to_color32(self.palette.text_muted),
-        );
-        paint_repo_icon(
-            ui.painter(),
-            Pos2::new(r_rect.left() + 24.0, r_cy),
-            to_color32(self.palette.text_muted),
-        );
-        paint_clipped_text(
-            ui,
-            Rect::from_min_max(Pos2::new(r_rect.left() + 36.0, r_rect.top()), r_rect.max),
-            Pos2::new(r_rect.left() + 36.0, r_cy),
-            egui::Align2::LEFT_CENTER,
-            &entry.name,
-            FontId::new(12.0, FontFamily::Proportional),
-            to_color32(self.palette.text_muted),
-        );
-        if r_resp.on_hover_text(entry.path.display().to_string()).clicked() {
-            Some(entry.path.clone())
-        } else {
-            None
+    fn handle_repo_dir_context_menu(
+        &mut self,
+        f_resp: &egui::Response,
+        rel_path: &str,
+        tr: &'static I18n,
+        pending_os_action: &mut Option<(PathBuf, Option<String>, OsQuickAction)>,
+    ) {
+        let Some(active_repo) = self.config.active_repo_path.clone() else {
+            return;
+        };
+        let rel_ctx = rel_path.to_string();
+        let dir_prefix = format!("{}/", rel_ctx.trim_matches('/'));
+        let stage_paths: Vec<String> = self
+            .snapshot
+            .files
+            .iter()
+            .filter(|f| {
+                f.path.starts_with(&dir_prefix)
+                    && !f.is_unchanged()
+                    && (f.worktree_status != cg_git::FileChangeKind::Clean || f.is_conflicted)
+            })
+            .map(|f| f.path.clone())
+            .collect();
+        let unstage_paths: Vec<String> = self
+            .snapshot
+            .files
+            .iter()
+            .filter(|f| f.path.starts_with(&dir_prefix) && f.is_staged())
+            .map(|f| f.path.clone())
+            .collect();
+        let mut pending_dir_git: Option<(bool, Vec<String>)> = None;
+        f_resp.context_menu(|ui| {
+            ui.label(RichText::new(&rel_ctx).strong().size(11.5));
+            ui.separator();
+            if ui
+                .add_enabled(
+                    !stage_paths.is_empty(),
+                    egui::Button::new(format!("+ {} ({})", tr.tb_stage, stage_paths.len())),
+                )
+                .clicked()
+            {
+                ui.close_menu();
+                pending_dir_git = Some((true, stage_paths.clone()));
+            }
+            if ui
+                .add_enabled(
+                    !unstage_paths.is_empty(),
+                    egui::Button::new(format!("- {} ({})", tr.tb_unstage, unstage_paths.len())),
+                )
+                .clicked()
+            {
+                ui.close_menu();
+                pending_dir_git = Some((false, unstage_paths.clone()));
+            }
+            ui.separator();
+            if let Some(act) = render_os_actions_menu(ui, tr) {
+                *pending_os_action = Some((active_repo.clone(), Some(rel_ctx.clone()), act));
+            }
+        });
+        if let Some((is_stage, paths)) = pending_dir_git {
+            let ctx = f_resp.ctx.clone();
+            let n = paths.len();
+            let (op, lbl) = if is_stage {
+                (
+                    LocalGitOp::StageFiles {
+                        repo: active_repo,
+                        paths,
+                    },
+                    tr.tb_stage,
+                )
+            } else {
+                (
+                    LocalGitOp::UnstageFiles {
+                        repo: active_repo,
+                        paths,
+                    },
+                    tr.tb_unstage,
+                )
+            };
+            self.dispatch_local_git_action(
+                &ctx,
+                op,
+                lbl,
+                format!("{lbl} '{rel_path}' ({n})"),
+                MutationPostHint::None,
+            );
         }
     }
 
@@ -608,6 +505,7 @@ impl CleverGitApp {
                 });
             return;
         }
+        let mut clicked_pr: Option<u64> = None;
         egui::ScrollArea::vertical()
             .id_salt("branches_or_prs_prs_scroll")
             .max_height(max_scroll_h)
@@ -624,11 +522,200 @@ impl CleverGitApp {
                         )
                         .clicked()
                     {
-                        self.hosting_ui.selected_pr_number = Some(pr.number);
-                        self.hosting_ui.pr_details_loaded_for = None;
-                        self.config.active_perspective = WindowPerspective::Hosting;
+                        clicked_pr = Some(pr.number);
                     }
                 }
             });
+        if let Some(pr_num) = clicked_pr {
+            self.hosting_ui.select_pr(pr_num);
+            self.config.active_perspective = WindowPerspective::Hosting;
+        }
+    }
+}
+
+pub(super) fn render_os_actions_menu(ui: &mut egui::Ui, tr: &'static I18n) -> Option<OsQuickAction> {
+    let mut chosen = None;
+    if ui.button(tr.os_open_terminal).clicked() {
+        ui.close_menu();
+        chosen = Some(OsQuickAction::OpenInTerminal);
+    }
+    if ui.button(tr.os_reveal_file_manager).clicked() {
+        ui.close_menu();
+        chosen = Some(OsQuickAction::RevealInFileManager);
+    }
+    if ui.button(tr.os_open_default_editor).clicked() {
+        ui.close_menu();
+        chosen = Some(OsQuickAction::OpenInDefaultEditor);
+    }
+    chosen
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_repo_leaf_context_menu(
+    ui: &mut egui::Ui,
+    repo_path: &std::path::Path,
+    current_group: Option<&str>,
+    group_names: &[String],
+    del_col: egui::Color32,
+    tr: &'static I18n,
+    pending_os_action: &mut Option<(PathBuf, Option<String>, OsQuickAction)>,
+    pending_move: &mut Option<(PathBuf, Option<String>)>,
+    pending_remove_repo: &mut Option<PathBuf>,
+    open_new_group: &mut bool,
+) {
+    if let Some(act) = render_os_actions_menu(ui, tr) {
+        *pending_os_action = Some((repo_path.to_path_buf(), None, act));
+    }
+    ui.separator();
+    ui.menu_button(tr.sb_move_to_group, |ui| {
+        let norm_cur = crate::state::caches_repo_rows::normalized_group_name(current_group);
+        if ui.radio(norm_cur.is_none(), tr.sb_ungrouped_label).clicked() {
+            ui.close_menu();
+            *pending_move = Some((repo_path.to_path_buf(), None));
+        }
+        for g in group_names {
+            if ui.radio(norm_cur.as_deref() == Some(g.as_str()), g).clicked() {
+                ui.close_menu();
+                *pending_move = Some((repo_path.to_path_buf(), Some(g.clone())));
+            }
+        }
+        ui.separator();
+        if ui.button(tr.sb_new_group).clicked() {
+            ui.close_menu();
+            *open_new_group = true;
+        }
+    });
+    ui.separator();
+    if ui
+        .button(RichText::new(tr.hosting_btn_remove).color(del_col))
+        .clicked()
+    {
+        ui.close_menu();
+        *pending_remove_repo = Some(repo_path.to_path_buf());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cg_core::WorkspaceConfig;
+    use cg_providers::{
+        CiCheckStatus, InlineReviewDraft, PrChangedFile, PrReviewEvent, PullRequestItem,
+        PullRequestState,
+    };
+
+    #[test]
+    fn clicking_different_pr_in_sidebar_resets_inline_review_drafts() {
+        let mut app = CleverGitApp::new_for_test(WorkspaceConfig::default());
+        app.hosting_ui.pull_requests = vec![
+            PullRequestItem {
+                number: 11,
+                title: "First PR".to_string(),
+                source_branch: "feat/one".to_string(),
+                target_branch: "main".to_string(),
+                author: "alice".to_string(),
+                state: PullRequestState::Open,
+                ci_status: CiCheckStatus::Success,
+                updated_at: "2026-11-29T12:00:00Z".to_string(),
+                description: String::new(),
+                comments: Vec::new(),
+            },
+            PullRequestItem {
+                number: 22,
+                title: "Second PR".to_string(),
+                source_branch: "feat/two".to_string(),
+                target_branch: "main".to_string(),
+                author: "bob".to_string(),
+                state: PullRequestState::Open,
+                ci_status: CiCheckStatus::Success,
+                updated_at: "2026-11-29T12:00:00Z".to_string(),
+                description: String::new(),
+                comments: Vec::new(),
+            },
+        ];
+        app.hosting_ui.selected_pr_number = Some(11);
+        app.hosting_ui.pr_details_loaded_for = Some(11);
+        app.hosting_ui.pr_files.push(PrChangedFile {
+            filename: "a.rs".to_string(),
+            status: "modified".to_string(),
+            additions: 1,
+            deletions: 0,
+            patch: String::new(),
+        });
+        app.hosting_ui.pr_inline_drafts.push(InlineReviewDraft {
+            file_path: "a.rs".to_string(),
+            line: 1,
+            side: "RIGHT".to_string(),
+            body: "draft".to_string(),
+        });
+        app.hosting_ui.pr_review_event = PrReviewEvent::Approve;
+        app.hosting_ui.pr_review_summary = "LGTM".to_string();
+        app.hosting_ui.pr_reply_draft = "reply".to_string();
+
+        let ctx = egui::Context::default();
+        let tr = app.config.i18n();
+        let mut pr2_rect = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(260.0, 240.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_sidebar_prs_list(ui, 200.0, tr);
+                });
+            },
+        );
+        // Find PR #22 text position from rendered output or click its row.
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(260.0, 240.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_sidebar_prs_list(ui, 200.0, tr);
+                });
+            },
+        );
+        for clipped in &out.shapes {
+            if let egui::epaint::Shape::Text(ts) = &clipped.shape
+                && ts.galley.text().contains("#22")
+            {
+                pr2_rect = Some(clipped.shape.visual_bounding_rect());
+            }
+        }
+        let pos = pr2_rect.expect("PR #22 row rendered").center();
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(260.0, 240.0),
+                    )),
+                    events: vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.render_sidebar_prs_list(ui, 200.0, tr);
+                    });
+                },
+            );
+        }
+
+        assert_eq!(app.hosting_ui.selected_pr_number, Some(22));
+        assert_eq!(app.config.active_perspective, WindowPerspective::Hosting);
+        assert!(app.hosting_ui.pr_details_loaded_for.is_none());
+        assert!(app.hosting_ui.pr_files.is_empty());
+        assert!(app.hosting_ui.pr_inline_drafts.is_empty());
+        assert_eq!(app.hosting_ui.pr_review_event, PrReviewEvent::Comment);
+        assert!(app.hosting_ui.pr_review_summary.is_empty());
+        assert!(app.hosting_ui.pr_reply_draft.is_empty());
     }
 }

@@ -9,7 +9,7 @@ use crate::syntax::SyntaxLanguage;
 use crate::theme::fonts::measure_text_width;
 use crate::theme::palette::{diff_hidden_ctx_bg, dock_header_bg, panel_border_color};
 use crate::theme::to_color32;
-use crate::widgets::binary_preview::render_binary_pair_preview_scoped;
+use crate::widgets::binary_preview::{BinaryPreviewScope, render_binary_pair_preview_scoped};
 use crate::widgets::diff_search::render_diff_search_bar;
 use crate::widgets::splitter::{
     measure_button_width, render_tile_header_grip, tile_header_chrome_w,
@@ -379,6 +379,18 @@ impl CleverGitApp {
         let Some(meta) = self.selection.current_diff_meta.clone() else {
             return false;
         };
+        if crate::widgets::binary_preview::render_svg_preview_or_fallthrough(
+            ui,
+            &meta,
+            &mut self.caches.binary_textures,
+            self.caches.diff_generation,
+            BinaryPreviewScope::WorkingTree,
+            "wt_svg_text_toggle",
+            &self.palette,
+            tr,
+        ) {
+            return true;
+        }
         if meta.any_binary() {
             if let Some(preview) = meta.binary_preview {
                 render_binary_pair_preview_scoped(
@@ -386,7 +398,7 @@ impl CleverGitApp {
                     &preview,
                     &mut self.caches.binary_textures,
                     self.caches.diff_generation,
-                    false,
+                    BinaryPreviewScope::WorkingTree,
                     &self.palette,
                     tr,
                 );

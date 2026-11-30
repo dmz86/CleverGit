@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=CleverGit
+GenericName=Git Client
+Comment=CleverGit 2.2 — Obsidian Studio cross-platform Git client
+Exec=clevergit %F
+Icon=clevergit
+Terminal=false
+Categories=Development;RevisionControl;
+Keywords=git;version-control;diff;merge;repository;
+StartupNotify=true
+StartupWMClass=clevergit

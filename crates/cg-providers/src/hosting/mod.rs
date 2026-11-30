@@ -1,6 +1,15 @@
+#[cfg(test)]
+pub(crate) mod azure_devops;
+#[cfg(not(test))]
 mod azure_devops;
+#[cfg(test)]
+pub(crate) mod bitbucket;
+#[cfg(not(test))]
 mod bitbucket;
 mod github_gitea;
+#[cfg(test)]
+pub(crate) mod gitlab;
+#[cfg(not(test))]
 mod gitlab;
 
 use std::path::Path;
@@ -9,8 +18,8 @@ use anyhow::Result;
 use cg_core::{HostingAccount, HostingProviderKind};
 
 use crate::{
-    CiCheckRun, HostingVerifyResult, MergeStrategy, PrChangedFile, PrCommitItem, PullRequestItem,
-    RemoteIssueItem, RemoteRepositoryItem, ReviewComment,
+    CiCheckRun, HostingVerifyResult, InlineReviewDraft, MergeStrategy, PrChangedFile, PrCommitItem,
+    PrReviewEvent, PullRequestItem, RemoteIssueItem, RemoteRepositoryItem, ReviewComment,
 };
 
 fn require_token(account: &HostingAccount) -> Result<&str> {
@@ -409,6 +418,9 @@ pub(crate) fn add_pr_comment(
     body: &str,
 ) -> Result<()> {
     let token = require_token(account)?;
+    if !file_path.trim().is_empty() && file_path.trim().trim_start_matches('/').is_empty() {
+        anyhow::bail!("Inline review comment file_path cannot be empty");
+    }
     let kind = account.effective_kind();
     let api_base = kind.default_api_url(&account.host_url);
     match kind {
@@ -426,6 +438,198 @@ pub(crate) fn add_pr_comment(
         ),
         HostingProviderKind::AzureDevOps => azure_devops::add_pr_comment(
             account, &api_base, token, repo_slug, pr_number, file_path, line, body,
+        ),
+    }
+}
+
+pub(crate) fn submit_pr_review(
+    account: &HostingAccount,
+    repo_slug: &str,
+    pr_number: u64,
+    event: PrReviewEvent,
+    body: &str,
+    inline_comments: &[InlineReviewDraft],
+) -> Result<()> {
+    let token = require_token(account)?;
+    for draft in inline_comments {
+        if draft.file_path.trim().trim_start_matches('/').is_empty() {
+            anyhow::bail!("Inline review comment file_path cannot be empty");
+        }
+        if draft.body.trim().is_empty() {
+            anyhow::bail!("Inline review comment body cannot be empty");
+        }
+    }
+    if event == PrReviewEvent::Comment && body.trim().is_empty() && inline_comments.is_empty() {
+        anyhow::bail!("Review comment body or inline comments cannot be empty");
+    }
+    let kind = account.effective_kind();
+    let api_base = kind.default_api_url(&account.host_url);
+    match kind {
+        HostingProviderKind::GitHub
+        | HostingProviderKind::GiteaForgejo
+        | HostingProviderKind::Codeberg
+        | HostingProviderKind::SelfHostedGit => github_gitea::submit_pr_review(
+            kind,
+            &api_base,
+            token,
+            repo_slug,
+            pr_number,
+            event,
+            body,
+            inline_comments,
+        ),
+        HostingProviderKind::GitLab => gitlab::submit_pr_review(
+            &api_base,
+            token,
+            repo_slug,
+            pr_number,
+            event,
+            body,
+            inline_comments,
+        ),
+        HostingProviderKind::Bitbucket => bitbucket::submit_pr_review(
+            account,
+            &api_base,
+            token,
+            repo_slug,
+            pr_number,
+            event,
+            body,
+            inline_comments,
+        ),
+        HostingProviderKind::AzureDevOps => azure_devops::submit_pr_review(
+            account,
+            &api_base,
+            token,
+            repo_slug,
+            pr_number,
+            event,
+            body,
+            inline_comments,
+        ),
+    }
+}
+
+pub(crate) fn reply_to_pr_comment(
+    account: &HostingAccount,
+    repo_slug: &str,
+    pr_number: u64,
+    thread_or_comment_id: &str,
+    body: &str,
+) -> Result<ReviewComment> {
+    let token = require_token(account)?;
+    if thread_or_comment_id.trim().is_empty() {
+        anyhow::bail!("Reply target comment/thread ID cannot be empty");
+    }
+    if body.trim().is_empty() {
+        anyhow::bail!("Reply comment body cannot be empty");
+    }
+    let kind = account.effective_kind();
+    let api_base = kind.default_api_url(&account.host_url);
+    match kind {
+        HostingProviderKind::GitHub
+        | HostingProviderKind::GiteaForgejo
+        | HostingProviderKind::Codeberg
+        | HostingProviderKind::SelfHostedGit => github_gitea::reply_to_pr_comment(
+            kind,
+            &api_base,
+            token,
+            repo_slug,
+            pr_number,
+            thread_or_comment_id,
+            body,
+        ),
+        HostingProviderKind::GitLab => gitlab::reply_to_pr_comment(
+            &api_base,
+            token,
+            repo_slug,
+            pr_number,
+            thread_or_comment_id,
+            body,
+        ),
+        HostingProviderKind::Bitbucket => bitbucket::reply_to_pr_comment(
+            account,
+            &api_base,
+            token,
+            repo_slug,
+            pr_number,
+            thread_or_comment_id,
+            body,
+        ),
+        HostingProviderKind::AzureDevOps => azure_devops::reply_to_pr_comment(
+            account,
+            &api_base,
+            token,
+            repo_slug,
+            pr_number,
+            thread_or_comment_id,
+            body,
+        ),
+    }
+}
+
+pub(crate) fn update_pull_request(
+    account: &HostingAccount,
+    repo_slug: &str,
+    pr_number: u64,
+    title: Option<&str>,
+    body: Option<&str>,
+    target_branch: Option<&str>,
+) -> Result<PullRequestItem> {
+    let token = require_token(account)?;
+    if title.is_none() && body.is_none() && target_branch.is_none() {
+        anyhow::bail!("At least one of title, body, or target_branch must be provided");
+    }
+    if title.is_some_and(|t| t.trim().is_empty()) {
+        anyhow::bail!("Pull request title cannot be empty");
+    }
+    if target_branch.is_some_and(|b| b.trim().is_empty()) {
+        anyhow::bail!("Target branch cannot be empty");
+    }
+    let kind = account.effective_kind();
+    let api_base = kind.default_api_url(&account.host_url);
+    match kind {
+        HostingProviderKind::GitHub
+        | HostingProviderKind::GiteaForgejo
+        | HostingProviderKind::Codeberg
+        | HostingProviderKind::SelfHostedGit => github_gitea::update_pull_request(
+            kind,
+            &api_base,
+            token,
+            repo_slug,
+            pr_number,
+            title,
+            body,
+            target_branch,
+        ),
+        HostingProviderKind::GitLab => gitlab::update_pull_request(
+            &api_base,
+            token,
+            repo_slug,
+            pr_number,
+            title,
+            body,
+            target_branch,
+        ),
+        HostingProviderKind::Bitbucket => bitbucket::update_pull_request(
+            account,
+            &api_base,
+            token,
+            repo_slug,
+            pr_number,
+            title,
+            body,
+            target_branch,
+        ),
+        HostingProviderKind::AzureDevOps => azure_devops::update_pull_request(
+            account,
+            &api_base,
+            token,
+            repo_slug,
+            pr_number,
+            title,
+            body,
+            target_branch,
         ),
     }
 }
@@ -739,6 +943,10 @@ pub(crate) fn sample_pull_requests() -> Vec<PullRequestItem> {
             updated_at: "12m ago".to_string(),
             description: "Implements SmartGit 26.1's 16-lane color palette (`#D99077`..`#E67E87`), regex Ref Grouping (`ttpGroupPatterns`), and virtualized row rendering.".to_string(),
             comments: vec![ReviewComment {
+                id: Some(1),
+                thread_id: Some("1".to_string()),
+                in_reply_to: None,
+                side: Some("RIGHT".to_string()),
                 author: "elena-m".to_string(),
                 file_path: "src/graph.rs".to_string(),
                 line: 14,

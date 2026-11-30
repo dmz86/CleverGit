@@ -27,6 +27,7 @@ pub(crate) enum AiJobOp {
     ExplainDiff {
         settings: AiSettings,
         diff: FileDiffDocument,
+        for_hosting_pr: bool,
     },
     ResolveConflictRegion {
         settings: AiSettings,
@@ -77,6 +78,7 @@ pub(crate) enum HostingJobOp {
         acct: HostingAccount,
     },
     OAuthFlow {
+        target_account_idx: Option<usize>,
         kind: HostingProviderKind,
         host_url: String,
         custom_cid: String,
@@ -127,6 +129,21 @@ pub(crate) enum HostingJobOp {
         pr_number: u64,
         file_path: String,
         line: usize,
+        body: String,
+    },
+    SubmitPrReview {
+        acct: HostingAccount,
+        slug: String,
+        pr_number: u64,
+        event: cg_providers::PrReviewEvent,
+        body: String,
+        inline_comments: Vec<cg_providers::InlineReviewDraft>,
+    },
+    ReplyToPrComment {
+        acct: HostingAccount,
+        slug: String,
+        pr_number: u64,
+        thread_or_comment_id: String,
         body: String,
     },
     ListUserRepos {
@@ -225,22 +242,28 @@ impl JobScheduler {
             | HostingJobOp::RequestChangesPullRequest { .. }
             | HostingJobOp::MergePullRequest { .. }
             | HostingJobOp::ClosePullRequest { .. }
-            | HostingJobOp::AddPrComment { .. } => JobScope::RepoScoped(self.repo_generation),
+            | HostingJobOp::AddPrComment { .. }
+            | HostingJobOp::SubmitPrReview { .. }
+            | HostingJobOp::ReplyToPrComment { .. } => JobScope::RepoScoped(self.repo_generation),
             HostingJobOp::VerifyAccount { .. }
             | HostingJobOp::OAuthFlow { .. }
             | HostingJobOp::ListUserRepos { .. }
             | HostingJobOp::SearchProviderRepos { .. }
             | HostingJobOp::DetectCliToken { .. } => JobScope::Global,
         };
+        let timeout = match &op {
+            HostingJobOp::OAuthFlow { .. } => Duration::from_secs(125),
+            _ => self.timeouts.hosting,
+        };
         let tr = cg_core::I18n::for_lang(self.lang);
-        let (job_id, cancel) =
-            self.alloc_slot(JobSlot::HostingSync, label, self.timeouts.hosting);
+        let (job_id, cancel) = self.alloc_slot(JobSlot::HostingSync, label, timeout);
         self.active_slot_is_repo_scoped[JobSlot::HostingSync.index()] =
             matches!(scope, JobScope::RepoScoped(_));
         let tx = self.tx.clone();
         let ctx = ctx.clone();
+        let cancel_worker = cancel.clone();
         std::thread::spawn(move || {
-            let output = super::hosting_jobs::run_hosting_job(op, tr);
+            let output = super::hosting_jobs::run_hosting_job(op, &cancel_worker, tr);
             let _ = tx.send(JobEnvelope {
                 job_id,
                 slot: JobSlot::HostingSync,
@@ -331,7 +354,11 @@ fn run_ai_job(op: AiJobOp, cancel: &CancellationToken) -> JobOutput {
                 model,
             }
         }
-        AiJobOp::ExplainDiff { settings, diff } => {
+        AiJobOp::ExplainDiff {
+            settings,
+            diff,
+            for_hosting_pr,
+        } => {
             let provider_label = settings.provider.label().to_string();
             let model = settings.model.clone();
             let file_path = diff.file_path.clone();
@@ -340,6 +367,7 @@ fn run_ai_job(op: AiJobOp, cancel: &CancellationToken) -> JobOutput {
                     .map_err(|e| e.to_string());
             JobOutput::AiDiffExplained {
                 file_path,
+                for_hosting_pr,
                 result,
                 provider_label,
                 model,

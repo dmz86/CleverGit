@@ -1,17 +1,14 @@
-use std::hash::{Hash, Hasher};
-
 use cg_core::ThemePalette;
 use cg_diff::{DiffLineKind, SideBySideCell};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Sense, Stroke, StrokeKind,
-    TextFormat, Vec2, epaint::CubicBezierShape, text::LayoutJob,
+    Vec2, epaint::CubicBezierShape,
 };
 
+use super::virtual_diff_text::{build_sbs_cell_job, hash_search_matches};
 use crate::state::caches::{SyntaxLayoutJobCache, hash_sbs_segments};
+use crate::syntax::SyntaxLanguage;
 use crate::syntax::guides::paint_indent_guides;
-use crate::syntax::{
-    SyntaxLanguage, clamp_display_line, search_match_bg, syntax_highlight_spans_for_lang,
-};
 use crate::theme::palette::{
     diff_add_word_bg, diff_del_word_bg, diff_mod_bg, panel_border_color, syntax_colors,
     transparent,
@@ -139,6 +136,8 @@ pub(crate) fn paint_sbs_line_pair_with_options(
             mid_rect,
             rect.min.y,
             row_h,
+            usable_w,
+            diff_sbs_split_ratio,
             opts.hunk_index,
             opts.is_first_in_group && opts.enable_line_actions,
             opts.is_modified_pair || left.is_some(),
@@ -153,6 +152,7 @@ pub(crate) fn paint_sbs_line_pair_with_options(
             rect.min.y,
             usable_w,
             diff_sbs_split_ratio,
+            true,
         );
     }
 
@@ -180,6 +180,8 @@ fn paint_sbs_gutter_buttons(
     mid_rect: Rect,
     row_top_y: f32,
     row_h: f32,
+    usable_w: f32,
+    diff_sbs_split_ratio: &mut f32,
     hunk_index: usize,
     is_first_in_group: bool,
     is_del_side: bool,
@@ -212,110 +214,172 @@ fn paint_sbs_gutter_buttons(
     );
     ui.painter().add(bez);
 
+    let drag_resp = interact_sbs_gutter_drag(
+        ui,
+        mid_rect,
+        row_top_y,
+        usable_w,
+        diff_sbs_split_ratio,
+        !is_first_in_group,
+    );
+
     if is_first_in_group {
         let tr = crate::app::active_i18n(ui.ctx());
-        if selected_file_staged {
-            let unstage_rect = Rect::from_min_size(
-                Pos2::new(mid_rect.left() + 6.0, mid_rect.top() + 1.0),
-                Vec2::new(26.0, row_h - 2.0),
-            );
-            let resp = ui.interact(
-                unstage_rect,
-                ui.id().with(("sbs_unstage", hunk_index, row_top_y as i32)),
-                Sense::click(),
-            );
-            apply_accessible_button(&resp, tr.diff_unstage_block, None, true);
-            if resp.hovered() {
-                ui.painter().rect_filled(
-                    unstage_rect,
-                    CornerRadius::same(3),
-                    to_color32(palette.accent_amber).gamma_multiply(0.22),
-                );
-            }
-            ui.painter().text(
-                unstage_rect.center(),
-                Align2::CENTER_CENTER,
-                "<<",
-                FontId::new(10.5, FontFamily::Monospace),
-                to_color32(palette.accent_amber),
-            );
-            if resp.has_focus() {
-                paint_focus_ring(ui, unstage_rect, CornerRadius::same(3), palette);
-            }
-            if resp
-                .on_hover_text(tr.diff_unstage_block)
-                .clicked()
-            {
-                *pending_action = Some(SbsPatchAction::Hunk {
-                    hunk_index,
-                    reverse: true,
-                    discard_wt: false,
-                });
-            }
+        let btn_hovered = if selected_file_staged {
+            paint_sbs_gutter_staged_btn(
+                ui, palette, mid_rect, row_top_y, row_h, hunk_index, tr, pending_action,
+            )
         } else {
-            let stage_rect = Rect::from_min_size(
-                Pos2::new(mid_rect.left() + 2.0, mid_rect.top() + 1.0),
-                Vec2::new(16.0, row_h - 2.0),
-            );
-            let discard_rect = Rect::from_min_size(
-                Pos2::new(mid_rect.left() + 20.0, mid_rect.top() + 1.0),
-                Vec2::new(16.0, row_h - 2.0),
-            );
-            let stage_resp = ui.interact(
-                stage_rect,
-                ui.id().with(("sbs_stage", hunk_index, row_top_y as i32)),
-                Sense::click(),
-            );
-            let discard_resp = ui.interact(
-                discard_rect,
-                ui.id().with(("sbs_disc", hunk_index, row_top_y as i32)),
-                Sense::click(),
-            );
-            apply_accessible_button(&stage_resp, tr.diff_stage_block, None, true);
-            apply_accessible_button(&discard_resp, tr.diff_discard_block, None, true);
-
-            ui.painter().text(
-                stage_rect.center(),
-                Align2::CENTER_CENTER,
-                ">>",
-                FontId::new(10.5, FontFamily::Monospace),
-                to_color32(palette.text_primary),
-            );
-            ui.painter().text(
-                discard_rect.center(),
-                Align2::CENTER_CENTER,
-                "x",
-                FontId::new(12.0, FontFamily::Monospace),
-                to_color32(palette.diff_del_fg),
-            );
-            if stage_resp.has_focus() {
-                paint_focus_ring(ui, stage_rect, CornerRadius::same(3), palette);
-            }
-            if discard_resp.has_focus() {
-                paint_focus_ring(ui, discard_rect, CornerRadius::same(3), palette);
-            }
-            if stage_resp
-                .on_hover_text(tr.diff_stage_block)
-                .clicked()
-            {
-                *pending_action = Some(SbsPatchAction::Hunk {
-                    hunk_index,
-                    reverse: false,
-                    discard_wt: false,
-                });
-            }
-            if discard_resp
-                .on_hover_text(tr.diff_discard_block)
-                .clicked()
-            {
-                *pending_action = Some(SbsPatchAction::Hunk {
-                    hunk_index,
-                    reverse: false,
-                    discard_wt: true,
-                });
-            }
+            paint_sbs_gutter_unstaged_btns(
+                ui, palette, mid_rect, row_top_y, row_h, hunk_index, tr, pending_action,
+            )
+        };
+        if drag_resp.dragged() || (drag_resp.hovered() && !btn_hovered) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_sbs_gutter_staged_btn(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    mid_rect: Rect,
+    row_top_y: f32,
+    row_h: f32,
+    hunk_index: usize,
+    tr: &'static cg_core::I18n,
+    pending_action: &mut Option<SbsPatchAction>,
+) -> bool {
+    let unstage_rect = Rect::from_min_size(
+        Pos2::new(mid_rect.left() + 6.0, mid_rect.top() + 1.0),
+        Vec2::new(26.0, row_h - 2.0),
+    );
+    let resp = ui.interact(
+        unstage_rect,
+        ui.id().with(("sbs_unstage", hunk_index, row_top_y as i32)),
+        Sense::click(),
+    );
+    apply_accessible_button(&resp, tr.diff_unstage_block, None, true);
+    let hovered = resp.hovered();
+    if hovered {
+        ui.painter().rect_filled(
+            unstage_rect,
+            CornerRadius::same(3),
+            to_color32(palette.accent_amber).gamma_multiply(0.22),
+        );
+    }
+    ui.painter().text(
+        unstage_rect.center(),
+        Align2::CENTER_CENTER,
+        "<<",
+        FontId::new(10.5, FontFamily::Monospace),
+        to_color32(palette.accent_amber),
+    );
+    if resp.has_focus() {
+        paint_focus_ring(ui, unstage_rect, CornerRadius::same(3), palette);
+    }
+    if resp.on_hover_text(tr.diff_unstage_block).clicked() {
+        *pending_action = Some(SbsPatchAction::Hunk {
+            hunk_index,
+            reverse: true,
+            discard_wt: false,
+        });
+    }
+    hovered
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_sbs_gutter_unstaged_btns(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    mid_rect: Rect,
+    row_top_y: f32,
+    row_h: f32,
+    hunk_index: usize,
+    tr: &'static cg_core::I18n,
+    pending_action: &mut Option<SbsPatchAction>,
+) -> bool {
+    let stage_rect = Rect::from_min_size(
+        Pos2::new(mid_rect.left() + 2.0, mid_rect.top() + 1.0),
+        Vec2::new(16.0, row_h - 2.0),
+    );
+    let discard_rect = Rect::from_min_size(
+        Pos2::new(mid_rect.left() + 20.0, mid_rect.top() + 1.0),
+        Vec2::new(16.0, row_h - 2.0),
+    );
+    let stage_resp = ui.interact(
+        stage_rect,
+        ui.id().with(("sbs_stage", hunk_index, row_top_y as i32)),
+        Sense::click(),
+    );
+    let discard_resp = ui.interact(
+        discard_rect,
+        ui.id().with(("sbs_disc", hunk_index, row_top_y as i32)),
+        Sense::click(),
+    );
+    apply_accessible_button(&stage_resp, tr.diff_stage_block, None, true);
+    apply_accessible_button(&discard_resp, tr.diff_discard_block, None, true);
+    let any_btn_hovered = stage_resp.hovered() || discard_resp.hovered();
+
+    ui.painter().text(
+        stage_rect.center(),
+        Align2::CENTER_CENTER,
+        ">>",
+        FontId::new(10.5, FontFamily::Monospace),
+        to_color32(palette.text_primary),
+    );
+    ui.painter().text(
+        discard_rect.center(),
+        Align2::CENTER_CENTER,
+        "x",
+        FontId::new(12.0, FontFamily::Monospace),
+        to_color32(palette.diff_del_fg),
+    );
+    if stage_resp.has_focus() {
+        paint_focus_ring(ui, stage_rect, CornerRadius::same(3), palette);
+    }
+    if discard_resp.has_focus() {
+        paint_focus_ring(ui, discard_rect, CornerRadius::same(3), palette);
+    }
+    if stage_resp.on_hover_text(tr.diff_stage_block).clicked() {
+        *pending_action = Some(SbsPatchAction::Hunk {
+            hunk_index,
+            reverse: false,
+            discard_wt: false,
+        });
+    }
+    if discard_resp.on_hover_text(tr.diff_discard_block).clicked() {
+        *pending_action = Some(SbsPatchAction::Hunk {
+            hunk_index,
+            reverse: false,
+            discard_wt: true,
+        });
+    }
+    any_btn_hovered
+}
+
+fn interact_sbs_gutter_drag(
+    ui: &mut egui::Ui,
+    mid_rect: Rect,
+    row_top_y: f32,
+    usable_w: f32,
+    diff_sbs_split_ratio: &mut f32,
+    always_set_hover_cursor: bool,
+) -> egui::Response {
+    let drag_resp = ui.interact(
+        mid_rect,
+        ui.id().with(("sbs_gutter_resize", row_top_y as i32)),
+        Sense::drag(),
+    );
+    if drag_resp.dragged() || (always_set_hover_cursor && drag_resp.hovered()) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    if drag_resp.dragged() && usable_w > 20.0 {
+        *diff_sbs_split_ratio =
+            (*diff_sbs_split_ratio + drag_resp.drag_delta().x / usable_w).clamp(0.20, 0.80);
+    }
+    drag_resp
 }
 
 fn paint_sbs_gutter_resizer(
@@ -325,24 +389,21 @@ fn paint_sbs_gutter_resizer(
     row_top_y: f32,
     usable_w: f32,
     diff_sbs_split_ratio: &mut f32,
+    always_set_hover_cursor: bool,
 ) {
     ui.painter().rect_filled(
         mid_rect,
         CornerRadius::ZERO,
         to_color32(palette.bg_secondary),
     );
-    let drag_resp = ui.interact(
+    let _ = interact_sbs_gutter_drag(
+        ui,
         mid_rect,
-        ui.id().with(("sbs_gutter_resize", row_top_y as i32)),
-        Sense::drag(),
+        row_top_y,
+        usable_w,
+        diff_sbs_split_ratio,
+        always_set_hover_cursor,
     );
-    if drag_resp.hovered() || drag_resp.dragged() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-    }
-    if drag_resp.dragged() && usable_w > 20.0 {
-        *diff_sbs_split_ratio =
-            (*diff_sbs_split_ratio + drag_resp.drag_delta().x / usable_w).clamp(0.20, 0.80);
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -600,167 +661,4 @@ fn paint_sbs_cell_text(
     );
     let galley = ui.fonts(|f| f.layout_job((*job_arc).clone()));
     code_painter.galley(Pos2::new(text_x, code_rect.top() + 2.0), galley, fg);
-}
-
-fn hash_search_matches(matches: &[(usize, usize, bool)]) -> u64 {
-    if matches.is_empty() {
-        return 0;
-    }
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    matches.hash(&mut h);
-    h.finish()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_sbs_cell_job(
-    palette: &ThemePalette,
-    font: &FontId,
-    cell: &SideBySideCell,
-    lang: SyntaxLanguage,
-    is_changed: bool,
-    emphasized_token_bg: Color32,
-    fg: Color32,
-    search_matches: &[(usize, usize, bool)],
-) -> LayoutJob {
-    let (visible_text, omitted_bytes) = clamp_display_line(&cell.text);
-    if omitted_bytes > 0 {
-        let mut job = LayoutJob::default();
-        crate::syntax::append_highlighted_line_with_matches(
-            &mut job,
-            &cell.text,
-            lang,
-            font,
-            palette,
-            None,
-            search_matches,
-        );
-        return job;
-    }
-    let syntax_spans = syntax_highlight_spans_for_lang(visible_text, lang, palette);
-    let mut job = LayoutJob::default();
-    let mut byte_cursor = 0usize;
-
-    for (seg_text, is_emp) in &cell.segments {
-        let seg_start = byte_cursor;
-        let seg_end = seg_start + seg_text.len();
-        byte_cursor = seg_end;
-
-        let base_bg = if *is_emp && is_changed {
-            emphasized_token_bg
-        } else {
-            transparent()
-        };
-
-        if seg_end <= cell.text.len() && !syntax_spans.is_empty() {
-            for &(tok_s, tok_e, tok_col) in &syntax_spans {
-                if tok_e <= seg_start {
-                    continue;
-                }
-                if tok_s >= seg_end {
-                    break;
-                }
-                let sub_s = seg_start.max(tok_s);
-                let sub_e = seg_end.min(tok_e);
-                if sub_s < sub_e {
-                    append_subspan_with_search(
-                        &mut job,
-                        &cell.text,
-                        sub_s,
-                        sub_e,
-                        font,
-                        tok_col,
-                        base_bg,
-                        palette,
-                        search_matches,
-                    );
-                }
-            }
-        } else {
-            job.append(
-                seg_text,
-                0.0,
-                TextFormat {
-                    font_id: font.clone(),
-                    color: fg,
-                    background: base_bg,
-                    ..Default::default()
-                },
-            );
-        }
-    }
-    job
-}
-
-#[allow(clippy::too_many_arguments)]
-fn append_subspan_with_search(
-    job: &mut LayoutJob,
-    line: &str,
-    sub_s: usize,
-    sub_e: usize,
-    font: &FontId,
-    tok_col: Color32,
-    base_bg: Color32,
-    palette: &ThemePalette,
-    search_matches: &[(usize, usize, bool)],
-) {
-    let normalized = crate::syntax::normalize_search_matches(line, search_matches);
-    if normalized.is_empty() {
-        job.append(
-            &line[sub_s..sub_e],
-            0.0,
-            TextFormat {
-                font_id: font.clone(),
-                color: tok_col,
-                background: base_bg,
-                ..Default::default()
-            },
-        );
-        return;
-    }
-
-    let mut cur = sub_s;
-    for &(ms, me, is_active) in &normalized {
-        if me <= cur || ms >= sub_e {
-            continue;
-        }
-        if ms > cur {
-            job.append(
-                &line[cur..ms],
-                0.0,
-                TextFormat {
-                    font_id: font.clone(),
-                    color: tok_col,
-                    background: base_bg,
-                    ..Default::default()
-                },
-            );
-        }
-        let hi_s = cur.max(ms);
-        let hi_e = sub_e.min(me);
-        if hi_s < hi_e {
-            job.append(
-                &line[hi_s..hi_e],
-                0.0,
-                TextFormat {
-                    font_id: font.clone(),
-                    color: tok_col,
-                    background: search_match_bg(palette, is_active),
-                    ..Default::default()
-                },
-            );
-            cur = hi_e;
-        }
-    }
-    if cur < sub_e {
-        job.append(
-            &line[cur..sub_e],
-            0.0,
-            TextFormat {
-                font_id: font.clone(),
-                color: tok_col,
-                background: base_bg,
-                ..Default::default()
-            },
-        );
-    }
 }

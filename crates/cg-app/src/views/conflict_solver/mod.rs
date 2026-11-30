@@ -26,13 +26,15 @@ impl CleverGitApp {
         let viewport_id = egui::ViewportId::from_hash_of("clevergit_3way_conflict_solver_window");
         let builder = egui::ViewportBuilder::default()
             .with_title(title)
+            .with_app_id("clevergit")
             .with_inner_size([1180.0, 650.0])
-            .with_min_inner_size([820.0, 440.0]);
+            .with_min_inner_size([680.0, 400.0]);
 
         ctx.show_viewport_immediate(viewport_id, builder, |ctx, _class| {
             if ctx.input(|i| i.viewport().close_requested()) {
                 self.conflict.show_conflict_solver_window = false;
             }
+            self.handle_conflict_viewport_shortcuts(ctx);
             let panel_bg = to_color32(self.palette.bg_primary);
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(panel_bg).inner_margin(egui::Margin::symmetric(6, 4)))
@@ -40,6 +42,39 @@ impl CleverGitApp {
                     self.render_conflict_solver_contents(ui, true);
                 });
         });
+    }
+
+    fn handle_conflict_viewport_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)
+                || i.consume_key(egui::Modifiers::CTRL, egui::Key::S)
+        }) {
+            self.save_resolved_conflict_to_repo(ctx);
+            return;
+        }
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let cmd_shift = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        let ctrl_shift = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
+        if ctx.input_mut(|i| {
+            i.consume_key(cmd_shift, egui::Key::Z)
+                || i.consume_key(ctrl_shift, egui::Key::Z)
+                || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y)
+                || i.consume_key(egui::Modifiers::CTRL, egui::Key::Y)
+        }) {
+            self.conflict.redo_edit();
+        } else if ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)
+                || i.consume_key(egui::Modifiers::CTRL, egui::Key::Z)
+        }) {
+            self.conflict.undo_edit();
+        } else if !ctx.memory(|m| m.any_popup_open())
+            && !self.conflict.history.can_undo()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.conflict.show_conflict_solver_window = false;
+        }
     }
 
     pub(crate) fn render_conflict_solver_contents(
@@ -58,6 +93,7 @@ impl CleverGitApp {
             ui.add_space(3.0);
             self.render_conflict_save_guard_banner(ui);
         }
+        self.render_conflict_post_resolve_banner(ui, is_standalone_window, tr);
         ui.add_space(2.0);
 
         let proj = self
@@ -174,6 +210,120 @@ impl CleverGitApp {
         if dismiss {
             self.conflict.save_guard_error = None;
         }
+    }
+
+    fn render_conflict_post_resolve_banner(
+        &mut self,
+        ui: &mut egui::Ui,
+        is_standalone_window: bool,
+        tr: &'static I18n,
+    ) {
+        let cur_path = self.conflict.conflict_doc.file_path.clone();
+        if cur_path.trim().is_empty() || self.conflict.conflict_doc.unresolved_conflicts() > 0 {
+            return;
+        }
+        let next_conflicted = self
+            .snapshot
+            .files
+            .iter()
+            .find(|f| f.is_conflicted && f.path != cur_path)
+            .map(|f| f.path.clone());
+        let has_active_op = matches!(
+            self.snapshot.active_operation,
+            Some(op) if op != cg_git::ActiveGitOperation::None
+        );
+        let saved_flag = ui
+            .ctx()
+            .data(|d| d.get_temp::<String>(egui::Id::new("cg_cs_saved_file")))
+            .as_deref()
+            == Some(cur_path.as_str());
+        let cur_still_conflicted = self
+            .snapshot
+            .files
+            .iter()
+            .find(|f| f.path == cur_path)
+            .is_some_and(|f| f.is_conflicted);
+        let is_saved = saved_flag || !cur_still_conflicted;
+        if !is_saved && next_conflicted.is_none() && !has_active_op {
+            return;
+        }
+
+        let mint = to_color32(self.palette.accent_mint);
+        let ctx = ui.ctx().clone();
+        ui.add_space(3.0);
+        egui::Frame::NONE
+            .fill(mint.gamma_multiply(0.14))
+            .stroke(Stroke::new(1.0, mint))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(egui::Margin::symmetric(10, 4))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("{} — '{cur_path}'", tr.cs_conflicts_resolved))
+                            .strong()
+                            .size(11.5)
+                            .color(mint),
+                    );
+                    if !is_saved
+                        && ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(tr.cs_save_and_stage)
+                                        .strong()
+                                        .color(on_dark_badge(&self.palette)),
+                                )
+                                .fill(mint)
+                                .small(),
+                            )
+                            .clicked()
+                    {
+                        self.save_resolved_conflict_to_repo(&ctx);
+                    }
+                    if let Some(next_path) = next_conflicted {
+                        let next_lbl = format!("{} ({next_path})", tr.cs_next_conflict);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(&next_lbl)
+                                        .strong()
+                                        .color(on_dark_badge(&self.palette)),
+                                )
+                                .fill(mint)
+                                .small(),
+                            )
+                            .clicked()
+                        {
+                            self.request_select_working_tree_file(&ctx, &next_path, false);
+                            self.request_load_conflict_document_for_file(&ctx, &next_path);
+                        }
+                    } else if has_active_op
+                        && ui
+                            .add_enabled(
+                                is_saved,
+                                egui::Button::new(
+                                    RichText::new(tr.banner_continue_op)
+                                        .strong()
+                                        .color(on_dark_badge(&self.palette)),
+                                )
+                                .fill(mint)
+                                .small(),
+                            )
+                            .clicked()
+                        && let Some(repo) = self.config.active_repo_path.clone()
+                    {
+                        self.dispatch_local_git_action(
+                            &ctx,
+                            LocalGitOp::ContinueActiveOperation { repo },
+                            tr.banner_continue_op,
+                            tr.banner_continue_op.to_string(),
+                            MutationPostHint::None,
+                        );
+                        if is_standalone_window {
+                            self.conflict.show_conflict_solver_window = false;
+                        }
+                    }
+                });
+            });
     }
 
     fn render_conflict_ai_suggestion_card(
@@ -359,6 +509,9 @@ impl CleverGitApp {
             let path = self.conflict.conflict_doc.file_path.clone();
             let label = format!("{} '{path}'", tr.cs_save_and_stage);
             let ok = format!("{} '{path}'", tr.cs_save_ok_prefix);
+            ctx.data_mut(|d| {
+                d.insert_temp(egui::Id::new("cg_cs_saved_file"), path.clone());
+            });
             self.dispatch_local_git_action(
                 ctx,
                 LocalGitOp::WriteIndexAndWorktree {

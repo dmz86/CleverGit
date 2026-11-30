@@ -1,10 +1,13 @@
 use anyhow::{Result, bail};
 use cg_core::{HostingAccount, HostingProviderKind};
 
-use crate::http::{AuthHeader, base64_encode, map_ureq_error, percent_encode, send_request_raw};
+use crate::http::{
+    AuthHeader, base64_encode, encode_url_path_segment, percent_encode, send_with_auth_fallback,
+};
 use crate::{
-    CiCheckRun, CiCheckStatus, HostingVerifyResult, MergeStrategy, PrChangedFile, PrCommitItem,
-    PullRequestItem, PullRequestState, RemoteIssueItem, RemoteRepositoryItem, ReviewComment,
+    CiCheckRun, CiCheckStatus, HostingVerifyResult, InlineReviewDraft, MergeStrategy,
+    PrChangedFile, PrCommitItem, PrReviewEvent, PullRequestItem, PullRequestState, RemoteIssueItem,
+    RemoteRepositoryItem, ReviewComment,
 };
 
 fn azure_basic_b64(token: &str) -> String {
@@ -67,10 +70,13 @@ fn extract_org_from_base_or_user(account: &HostingAccount, api_base: &str) -> Re
 fn azure_org_root(account: &HostingAccount, api_base: &str, org: &str) -> String {
     let base = api_base.trim().trim_end_matches('/');
     let lower = base.to_ascii_lowercase();
+    let org_enc = encode_url_path_segment(org.trim());
     if lower.starts_with("http://127.0.0.1") || lower.starts_with("http://localhost") {
-        return format!("{base}/{org}");
+        return format!("{base}/{org_enc}");
     }
-    if lower.ends_with(&format!("/{}", org.to_ascii_lowercase())) {
+    if lower.ends_with(&format!("/{}", org.to_ascii_lowercase()))
+        || lower.ends_with(&format!("/{}", org_enc.to_ascii_lowercase()))
+    {
         base.to_string()
     } else if !account.host_url.trim().is_empty()
         && account
@@ -82,8 +88,13 @@ fn azure_org_root(account: &HostingAccount, api_base: &str, org: &str) -> String
     {
         account.host_url.trim().trim_end_matches('/').to_string()
     } else {
-        format!("{base}/{org}")
+        format!("{base}/{org_enc}")
     }
+}
+
+fn looks_like_oauth_bearer_token(token: &str) -> bool {
+    let t = token.trim();
+    t.starts_with("eyJ") || (t.matches('.').count() == 2 && t.len() > 60)
 }
 
 fn azure_request_json(
@@ -92,16 +103,25 @@ fn azure_request_json(
     token: &str,
     body: Option<&serde_json::Value>,
 ) -> Result<serde_json::Value> {
-    let b64 = azure_basic_b64(token);
-    let resp = send_request_raw(
+    let trimmed = token.trim();
+    let b64 = azure_basic_b64(trimmed);
+    let (primary, secondary) = if trimmed.is_empty() {
+        (AuthHeader::None, None)
+    } else if looks_like_oauth_bearer_token(trimmed) {
+        (AuthHeader::Bearer(trimmed), Some(AuthHeader::Basic(&b64)))
+    } else {
+        (AuthHeader::Basic(&b64), Some(AuthHeader::Bearer(trimmed)))
+    };
+    let resp = send_with_auth_fallback(
+        "Azure DevOps",
         method,
         url,
         Some("application/json"),
-        &AuthHeader::Basic(&b64),
+        primary,
+        secondary,
         body,
-        12,
-    )
-    .map_err(|e| map_ureq_error("Azure DevOps", *e, token))?;
+        trimmed,
+    )?;
     let text = resp.into_string().unwrap_or_default();
     if text.trim().is_empty() {
         return Ok(serde_json::Value::Null);
@@ -259,6 +279,75 @@ pub(crate) fn create_remote_repository(
     })
 }
 
+fn parse_azure_pr(pr: &serde_json::Value) -> PullRequestItem {
+    let number = pr
+        .get("pullRequestId")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let title = pr
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let description = pr
+        .get("description")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let author = pr
+        .get("createdBy")
+        .and_then(|c| c.get("displayName"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let source_branch = pr
+        .get("sourceRefName")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .trim_start_matches("refs/heads/")
+        .to_string();
+    let target_branch = pr
+        .get("targetRefName")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .trim_start_matches("refs/heads/")
+        .to_string();
+    let is_draft = pr
+        .get("isDraft")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let status_str = pr
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("active");
+    let state = if is_draft && status_str == "active" {
+        PullRequestState::Draft
+    } else {
+        match status_str {
+            "completed" => PullRequestState::Merged,
+            "abandoned" => PullRequestState::Closed,
+            _ => PullRequestState::Open,
+        }
+    };
+    let updated_at = pr
+        .get("creationDate")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    PullRequestItem {
+        number,
+        title,
+        author,
+        source_branch,
+        target_branch,
+        state,
+        ci_status: CiCheckStatus::Warning,
+        updated_at,
+        description,
+        comments: Vec::new(),
+    }
+}
+
 pub(crate) fn fetch_pull_requests(
     account: &HostingAccount,
     api_base: &str,
@@ -276,72 +365,7 @@ pub(crate) fn fetch_pull_requests(
     let mut out = Vec::new();
     if let Some(arr) = json.get("value").and_then(|v| v.as_array()) {
         for pr in arr {
-            let number = pr
-                .get("pullRequestId")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let title = pr
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let description = pr
-                .get("description")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let author = pr
-                .get("createdBy")
-                .and_then(|c| c.get("displayName"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown")
-                .to_string();
-            let source_branch = pr
-                .get("sourceRefName")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .trim_start_matches("refs/heads/")
-                .to_string();
-            let target_branch = pr
-                .get("targetRefName")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .trim_start_matches("refs/heads/")
-                .to_string();
-            let is_draft = pr
-                .get("isDraft")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let status_str = pr
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("active");
-            let state = if is_draft && status_str == "active" {
-                PullRequestState::Draft
-            } else {
-                match status_str {
-                    "completed" => PullRequestState::Merged,
-                    "abandoned" => PullRequestState::Closed,
-                    _ => PullRequestState::Open,
-                }
-            };
-            let updated_at = pr
-                .get("creationDate")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            out.push(PullRequestItem {
-                number,
-                title,
-                author,
-                source_branch,
-                target_branch,
-                state,
-                ci_status: CiCheckStatus::Warning,
-                updated_at,
-                description,
-                comments: Vec::new(),
-            });
+            out.push(parse_azure_pr(pr));
         }
     }
     Ok(out)
@@ -386,6 +410,87 @@ pub(crate) fn create_pull_request(
     })
 }
 
+fn resolve_current_azure_user_id(
+    account: &HostingAccount,
+    root: &str,
+    project: &str,
+    repo: &str,
+    pr_number: u64,
+    token: &str,
+) -> Option<String> {
+    let conn_url = format!("{root}/_apis/connectionData?api-version=7.1-preview.1");
+    if let Ok(json) = azure_request_json("GET", &conn_url, token, None)
+        && let Some(id) = json
+            .get("authenticatedUser")
+            .and_then(|u| u.get("id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return Some(id.to_string());
+    }
+
+    let rev_url = format!(
+        "{root}/{}/_apis/git/repositories/{}/pullrequests/{pr_number}/reviewers?api-version=7.1",
+        percent_encode(project),
+        percent_encode(repo)
+    );
+    if let Ok(json) = azure_request_json("GET", &rev_url, token, None)
+        && let Some(arr) = json.get("value").and_then(|v| v.as_array())
+    {
+        let user_hint = account.username.trim();
+        if !user_hint.is_empty() {
+            for r in arr {
+                let id = r.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let uname = r.get("uniqueName").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let dname = r.get("displayName").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if !id.is_empty()
+                    && (id.eq_ignore_ascii_case(user_hint)
+                        || uname.eq_ignore_ascii_case(user_hint)
+                        || dname.eq_ignore_ascii_case(user_hint))
+                {
+                    return Some(id.to_string());
+                }
+            }
+        }
+        if arr.len() == 1
+            && let Some(id) = arr[0]
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return Some(id.to_string());
+        }
+    }
+    None
+}
+
+fn try_cast_azure_reviewer_vote(
+    account: &HostingAccount,
+    api_base: &str,
+    token: &str,
+    repo_slug: &str,
+    pr_number: u64,
+    vote: i32,
+) -> Result<bool> {
+    let (org, project, repo) = parse_azure_slug(account, api_base, repo_slug)?;
+    let root = azure_org_root(account, api_base, &org);
+    let Some(reviewer_id) =
+        resolve_current_azure_user_id(account, &root, &project, &repo, pr_number, token)
+    else {
+        return Ok(false);
+    };
+    let vote_url = format!(
+        "{root}/{}/_apis/git/repositories/{}/pullrequests/{pr_number}/reviewers/{}?api-version=7.1",
+        percent_encode(&project),
+        percent_encode(&repo),
+        encode_url_path_segment(&reviewer_id)
+    );
+    let payload = serde_json::json!({ "vote": vote });
+    Ok(azure_request_json("PUT", &vote_url, token, Some(&payload)).is_ok())
+}
+
 pub(crate) fn approve_pull_request(
     account: &HostingAccount,
     api_base: &str,
@@ -393,6 +498,9 @@ pub(crate) fn approve_pull_request(
     repo_slug: &str,
     pr_number: u64,
 ) -> Result<()> {
+    if try_cast_azure_reviewer_vote(account, api_base, token, repo_slug, pr_number, 10)? {
+        return Ok(());
+    }
     add_pr_comment(
         account,
         api_base,
@@ -413,6 +521,13 @@ pub(crate) fn request_changes_pull_request(
     pr_number: u64,
     body: &str,
 ) -> Result<()> {
+    let voted = try_cast_azure_reviewer_vote(account, api_base, token, repo_slug, pr_number, -10)?;
+    if voted {
+        if !body.trim().is_empty() {
+            add_pr_comment(account, api_base, token, repo_slug, pr_number, "", 0, body.trim())?;
+        }
+        return Ok(());
+    }
     let msg = if body.trim().is_empty() {
         "Changes requested via CleverGit."
     } else {
@@ -496,19 +611,34 @@ pub(crate) fn fetch_pr_comments(
     let mut out = Vec::new();
     if let Some(threads) = json.get("value").and_then(|v| v.as_array()) {
         for thread in threads {
-            let file_path = thread
-                .get("threadContext")
+            let thread_id = thread
+                .get("id")
+                .and_then(|v| v.as_u64())
+                .map(|id| id.to_string());
+            let ctx = thread.get("threadContext");
+            let file_path = ctx
                 .and_then(|c| c.get("filePath"))
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
                 .trim_start_matches('/')
                 .to_string();
-            let line = thread
-                .get("threadContext")
+            let right_line = ctx
                 .and_then(|c| c.get("rightFileStart"))
                 .and_then(|s| s.get("line"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize;
+                .and_then(|v| v.as_u64());
+            let left_line = ctx
+                .and_then(|c| c.get("leftFileStart"))
+                .and_then(|s| s.get("line"))
+                .and_then(|v| v.as_u64());
+            let (line, side) = if let Some(rl) = right_line {
+                (rl as usize, Some("RIGHT".to_string()))
+            } else if let Some(ll) = left_line {
+                (ll as usize, Some("LEFT".to_string()))
+            } else if !file_path.is_empty() {
+                (0, Some("RIGHT".to_string()))
+            } else {
+                (0, None)
+            };
             if let Some(comments) = thread.get("comments").and_then(|v| v.as_array()) {
                 for c in comments {
                     let body = c
@@ -519,6 +649,11 @@ pub(crate) fn fetch_pr_comments(
                     if body.is_empty() {
                         continue;
                     }
+                    let id = c.get("id").and_then(|v| v.as_u64());
+                    let in_reply_to = c
+                        .get("parentCommentId")
+                        .and_then(|v| v.as_u64())
+                        .filter(|&p| p > 0);
                     let author = c
                         .get("author")
                         .and_then(|a| a.get("displayName"))
@@ -531,6 +666,10 @@ pub(crate) fn fetch_pr_comments(
                         .unwrap_or_default()
                         .to_string();
                     out.push(ReviewComment {
+                        id,
+                        thread_id: thread_id.clone(),
+                        in_reply_to,
+                        side: side.clone(),
                         author,
                         file_path: file_path.clone(),
                         line,
@@ -545,7 +684,7 @@ pub(crate) fn fetch_pr_comments(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn add_pr_comment(
+fn post_thread_comment(
     account: &HostingAccount,
     api_base: &str,
     token: &str,
@@ -553,6 +692,7 @@ pub(crate) fn add_pr_comment(
     pr_number: u64,
     file_path: &str,
     line: usize,
+    side: &str,
     body: &str,
 ) -> Result<()> {
     let (org, project, repo) = parse_azure_slug(account, api_base, repo_slug)?;
@@ -566,15 +706,225 @@ pub(crate) fn add_pr_comment(
         "comments": [{ "parentCommentId": 0, "content": body, "commentType": 1 }],
         "status": 1
     });
-    if !file_path.trim().is_empty() && line > 0 {
-        payload["threadContext"] = serde_json::json!({
-            "filePath": format!("/{}", file_path.trim_start_matches('/')),
-            "rightFileStart": { "line": line, "offset": 1 },
-            "rightFileEnd": { "line": line, "offset": 1 }
-        });
+    if !file_path.trim().is_empty() {
+        let clean = file_path.trim().trim_start_matches('/');
+        if clean.is_empty() {
+            anyhow::bail!("Inline review comment file_path cannot be empty");
+        }
+        if line > 0 {
+            let file_str = format!("/{clean}");
+            if side.eq_ignore_ascii_case("LEFT") {
+                payload["threadContext"] = serde_json::json!({
+                    "filePath": file_str,
+                    "leftFileStart": { "line": line, "offset": 1 },
+                    "leftFileEnd": { "line": line, "offset": 1 }
+                });
+            } else {
+                payload["threadContext"] = serde_json::json!({
+                    "filePath": file_str,
+                    "rightFileStart": { "line": line, "offset": 1 },
+                    "rightFileEnd": { "line": line, "offset": 1 }
+                });
+            }
+        }
     }
     azure_request_json("POST", &url, token, Some(&payload))?;
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_pr_comment(
+    account: &HostingAccount,
+    api_base: &str,
+    token: &str,
+    repo_slug: &str,
+    pr_number: u64,
+    file_path: &str,
+    line: usize,
+    body: &str,
+) -> Result<()> {
+    let eff_line = if file_path.trim().is_empty() {
+        0
+    } else {
+        line.max(1)
+    };
+    post_thread_comment(
+        account, api_base, token, repo_slug, pr_number, file_path, eff_line, "RIGHT", body,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn submit_pr_review(
+    account: &HostingAccount,
+    api_base: &str,
+    token: &str,
+    repo_slug: &str,
+    pr_number: u64,
+    event: PrReviewEvent,
+    body: &str,
+    inline_comments: &[InlineReviewDraft],
+) -> Result<()> {
+    for draft in inline_comments {
+        post_thread_comment(
+            account,
+            api_base,
+            token,
+            repo_slug,
+            pr_number,
+            &draft.file_path,
+            draft.line.max(1),
+            &draft.side,
+            &draft.body,
+        )?;
+    }
+    match event {
+        PrReviewEvent::Approve => {
+            let voted =
+                try_cast_azure_reviewer_vote(account, api_base, token, repo_slug, pr_number, 10)?;
+            if voted {
+                if !body.trim().is_empty() {
+                    add_pr_comment(
+                        account,
+                        api_base,
+                        token,
+                        repo_slug,
+                        pr_number,
+                        "",
+                        0,
+                        body.trim(),
+                    )?;
+                }
+            } else {
+                let msg = if body.trim().is_empty() {
+                    "Approved via CleverGit."
+                } else {
+                    body.trim()
+                };
+                add_pr_comment(account, api_base, token, repo_slug, pr_number, "", 0, msg)?;
+            }
+        }
+        PrReviewEvent::RequestChanges => {
+            request_changes_pull_request(account, api_base, token, repo_slug, pr_number, body)?;
+        }
+        PrReviewEvent::Comment => {
+            if !body.trim().is_empty() {
+                add_pr_comment(
+                    account,
+                    api_base,
+                    token,
+                    repo_slug,
+                    pr_number,
+                    "",
+                    0,
+                    body.trim(),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn reply_to_pr_comment(
+    account: &HostingAccount,
+    api_base: &str,
+    token: &str,
+    repo_slug: &str,
+    pr_number: u64,
+    thread_or_comment_id: &str,
+    body: &str,
+) -> Result<ReviewComment> {
+    let thread_id: u64 = thread_or_comment_id
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|&id| id > 0)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid Azure DevOps thread ID '{}': expected positive integer",
+                thread_or_comment_id.trim()
+            )
+        })?;
+    let (org, project, repo) = parse_azure_slug(account, api_base, repo_slug)?;
+    let root = azure_org_root(account, api_base, &org);
+    let url = format!(
+        "{root}/{}/_apis/git/repositories/{}/pullrequests/{pr_number}/threads/{thread_id}/comments?api-version=7.1",
+        percent_encode(&project),
+        percent_encode(&repo)
+    );
+    let payload = serde_json::json!({
+        "content": body,
+        "parentCommentId": 0,
+        "commentType": 1
+    });
+    let c = azure_request_json("POST", &url, token, Some(&payload))?;
+    let id = c.get("id").and_then(|v| v.as_u64());
+    let in_reply_to = c
+        .get("parentCommentId")
+        .and_then(|v| v.as_u64())
+        .filter(|&p| p > 0);
+    let author = c
+        .get("author")
+        .and_then(|a| a.get("displayName"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let reply_body = c
+        .get("content")
+        .and_then(|v| v.as_str())
+        .unwrap_or(body)
+        .to_string();
+    let created_at = c
+        .get("publishedDate")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    Ok(ReviewComment {
+        id,
+        thread_id: Some(thread_id.to_string()),
+        in_reply_to,
+        side: None,
+        author,
+        file_path: String::new(),
+        line: 0,
+        body: reply_body,
+        created_at,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_pull_request(
+    account: &HostingAccount,
+    api_base: &str,
+    token: &str,
+    repo_slug: &str,
+    pr_number: u64,
+    title: Option<&str>,
+    body: Option<&str>,
+    target_branch: Option<&str>,
+) -> Result<PullRequestItem> {
+    let (org, project, repo) = parse_azure_slug(account, api_base, repo_slug)?;
+    let root = azure_org_root(account, api_base, &org);
+    let url = format!(
+        "{root}/{}/_apis/git/repositories/{}/pullrequests/{pr_number}?api-version=7.1",
+        percent_encode(&project),
+        percent_encode(&repo)
+    );
+    let mut map = serde_json::Map::new();
+    if let Some(t) = title {
+        map.insert("title".to_string(), serde_json::json!(t.trim()));
+    }
+    if let Some(b) = body {
+        map.insert("description".to_string(), serde_json::json!(b));
+    }
+    if let Some(tb) = target_branch {
+        let clean = tb.trim().trim_start_matches("refs/heads/");
+        map.insert(
+            "targetRefName".to_string(),
+            serde_json::json!(format!("refs/heads/{clean}")),
+        );
+    }
+    let pr = azure_request_json("PATCH", &url, token, Some(&serde_json::Value::Object(map)))?;
+    Ok(parse_azure_pr(&pr))
 }
 
 pub(crate) fn fetch_pr_commits(

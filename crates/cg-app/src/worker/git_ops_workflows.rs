@@ -70,13 +70,28 @@ fn execute_batch_and_merge_rebase_op(
                 .map_err(|e| e.to_string()),
             None,
         ),
-        LocalGitOp::ContinueActiveOperation { repo } => (
-            repo.clone(),
-            engine
-                .continue_active_operation(repo)
-                .map_err(|e| e.to_string()),
-            None,
-        ),
+        LocalGitOp::ContinueActiveOperation { repo } => {
+            let stack_state_file =
+                crate::worker::fs_watcher::resolve_git_dir_for_watch(repo)
+                    .join("clevergit-stack-rebase.json");
+            let res = if stack_state_file.is_file() {
+                engine
+                    .cascade_rebase_continue(repo)
+                    .map_err(|e| e.to_string())
+                    .and_then(|report| match report.status {
+                        cg_git::CascadeRebaseStatus::PausedOnConflict => Err(report
+                            .conflict_message
+                            .unwrap_or_else(|| "Conflict during cascade rebase".to_string())),
+                        cg_git::CascadeRebaseStatus::Completed
+                        | cg_git::CascadeRebaseStatus::NothingToRebase => Ok(()),
+                    })
+            } else {
+                engine
+                    .continue_active_operation(repo)
+                    .map_err(|e| e.to_string())
+            };
+            (repo.clone(), res, None)
+        }
         LocalGitOp::SkipActiveOperation { repo } => (
             repo.clone(),
             engine
@@ -84,13 +99,21 @@ fn execute_batch_and_merge_rebase_op(
                 .map_err(|e| e.to_string()),
             None,
         ),
-        LocalGitOp::AbortActiveOperation { repo } => (
-            repo.clone(),
-            engine
-                .abort_active_operation(repo)
-                .map_err(|e| e.to_string()),
-            None,
-        ),
+        LocalGitOp::AbortActiveOperation { repo } => {
+            let stack_state_file =
+                crate::worker::fs_watcher::resolve_git_dir_for_watch(repo)
+                    .join("clevergit-stack-rebase.json");
+            let res = if stack_state_file.is_file() {
+                engine
+                    .cascade_rebase_abort(repo, true)
+                    .map_err(|e| e.to_string())
+            } else {
+                engine
+                    .abort_active_operation(repo)
+                    .map_err(|e| e.to_string())
+            };
+            (repo.clone(), res, None)
+        }
         LocalGitOp::BisectMark { repo, good } => (
             repo.clone(),
             engine
@@ -393,92 +416,176 @@ fn resolve_worktree_from_git_dir(
     }
 }
 
+pub(crate) fn run_git_op_with_account_refresh<F>(
+    engine: &mut GitEngine,
+    acct: Option<cg_core::HostingAccount>,
+    mut op_fn: F,
+) -> (anyhow::Result<String>, Option<cg_core::HostingAccount>)
+where
+    F: FnMut(&mut GitEngine, Option<&cg_git::CloneAuth>) -> anyhow::Result<String>,
+{
+    let Some(mut a) = acct else {
+        return (op_fn(engine, None), None);
+    };
+    let mut refreshed = matches!(
+        cg_providers::HostingIntegration::check_or_refresh_token(&mut a),
+        Ok(true)
+    )
+    .then(|| a.clone());
+    let mk_auth = |acc: &cg_core::HostingAccount| cg_git::CloneAuth::StoredToken {
+        kind: acc.effective_kind(),
+        username: acc.username.clone(),
+        token: acc.token.clone(),
+    };
+    let auth = mk_auth(&a);
+    match op_fn(engine, Some(&auth)) {
+        Ok(out) => (Ok(out), refreshed),
+        Err(err) => {
+            if refreshed.is_none()
+                && !a.refresh_token.trim().is_empty()
+                && cg_providers::HostingIntegration::is_git_auth_error(&err.to_string())
+                && cg_providers::HostingIntegration::refresh_oauth_token(&mut a, "", "").is_ok()
+            {
+                refreshed = Some(a.clone());
+                let retry_auth = mk_auth(&a);
+                return (op_fn(engine, Some(&retry_auth)), refreshed);
+            }
+            (Err(err), refreshed)
+        }
+    }
+}
+
 pub(crate) fn execute_remote_op(
     engine: &mut GitEngine,
     op: RemoteGitOp,
     tr: &'static cg_core::I18n,
-) -> (String, bool) {
+) -> (String, bool, Option<cg_core::HostingAccount>) {
     match op {
         RemoteGitOp::Pull {
             repo,
             rebase,
             autostash,
-            auth,
-        } => match engine.pull_with_auth(&repo, rebase, autostash, auth.as_ref()) {
-            Ok(_) => {
-                let msg = if rebase {
-                    format!("{} (--rebase)", tr.job_pull_ok)
-                } else {
-                    tr.job_pull_ok.to_string()
-                };
-                (msg, false)
+            acct,
+        } => {
+            let (res, refreshed) = run_git_op_with_account_refresh(engine, acct, |eng, auth| {
+                eng.pull_with_auth(&repo, rebase, autostash, auth)
+            });
+            match res {
+                Ok(_) => {
+                    let msg = if rebase {
+                        format!("{} (--rebase)", tr.job_pull_ok)
+                    } else {
+                        tr.job_pull_ok.to_string()
+                    };
+                    (msg, false, refreshed)
+                }
+                Err(e) => (format!("{}: {e}", tr.job_pull_failed), true, refreshed),
             }
-            Err(e) => (format!("{}: {e}", tr.job_pull_failed), true),
-        },
+        }
         RemoteGitOp::Push {
             repo,
             force_with_lease,
             push_tags,
-            auth,
-        } => match engine.push_with_auth(&repo, force_with_lease, push_tags, auth.as_ref()) {
-            Ok(_) => {
-                let msg = if force_with_lease {
-                    format!("{} (--force-with-lease)", tr.job_push_ok)
-                } else if push_tags {
-                    format!("{} (--follow-tags)", tr.job_push_ok)
-                } else {
-                    tr.job_push_ok.to_string()
-                };
-                (msg, false)
+            acct,
+        } => {
+            let (res, refreshed) = run_git_op_with_account_refresh(engine, acct, |eng, auth| {
+                eng.push_with_auth(&repo, force_with_lease, push_tags, auth)
+            });
+            match res {
+                Ok(_) => {
+                    let msg = if force_with_lease {
+                        format!("{} (--force-with-lease)", tr.job_push_ok)
+                    } else if push_tags {
+                        format!("{} (--follow-tags)", tr.job_push_ok)
+                    } else {
+                        tr.job_push_ok.to_string()
+                    };
+                    (msg, false, refreshed)
+                }
+                Err(e) => {
+                    let label = if force_with_lease {
+                        tr.job_force_push_failed
+                    } else if push_tags {
+                        tr.job_push_tags_failed
+                    } else {
+                        tr.job_push_failed
+                    };
+                    (format!("{label}: {e}"), true, refreshed)
+                }
             }
-            Err(e) => {
-                let label = if force_with_lease {
-                    tr.job_force_push_failed
-                } else if push_tags {
-                    tr.job_push_tags_failed
-                } else {
-                    tr.job_push_failed
-                };
-                (format!("{label}: {e}"), true)
-            }
-        },
+        }
         RemoteGitOp::Sync {
             repo,
             rebase,
             autostash,
-            auth,
-        } => match engine.pull_with_auth(&repo, rebase, autostash, auth.as_ref()) {
-            Ok(_) => match engine.push_with_auth(&repo, false, false, auth.as_ref()) {
-                Ok(_) => (tr.job_sync_ok.to_string(), false),
-                Err(e) => (format!("{}: {e}", tr.job_sync_push_failed), true),
-            },
-            Err(e) => (format!("{}: {e}", tr.job_sync_failed), true),
-        },
-        RemoteGitOp::FetchAll { repo, auth } => {
-            match engine.fetch_all_with_auth(&repo, auth.as_ref()) {
-                Ok(_) => (tr.job_fetch_ok.to_string(), false),
-                Err(e) => (format!("{}: {e}", tr.job_fetch_failed), true),
+            acct,
+        } => {
+            let (pull_res, mut refreshed) =
+                run_git_op_with_account_refresh(engine, acct.clone(), |eng, auth| {
+                    eng.pull_with_auth(&repo, rebase, autostash, auth)
+                });
+            match pull_res {
+                Ok(_) => {
+                    let next_acct = refreshed.clone().or(acct);
+                    let (push_res, push_refreshed) =
+                        run_git_op_with_account_refresh(engine, next_acct, |eng, auth| {
+                            eng.push_with_auth(&repo, false, false, auth)
+                        });
+                    if push_refreshed.is_some() {
+                        refreshed = push_refreshed;
+                    }
+                    match push_res {
+                        Ok(_) => (tr.job_sync_ok.to_string(), false, refreshed),
+                        Err(e) => (format!("{}: {e}", tr.job_sync_push_failed), true, refreshed),
+                    }
+                }
+                Err(e) => (format!("{}: {e}", tr.job_sync_failed), true, refreshed),
+            }
+        }
+        RemoteGitOp::FetchAll { repo, acct } => {
+            let (res, refreshed) = run_git_op_with_account_refresh(engine, acct, |eng, auth| {
+                eng.fetch_all_with_auth(&repo, auth)
+            });
+            match res {
+                Ok(_) => (tr.job_fetch_ok.to_string(), false, refreshed),
+                Err(e) => (format!("{}: {e}", tr.job_fetch_failed), true, refreshed),
             }
         }
         RemoteGitOp::Gc { repo } => match engine.run_garbage_collector(&repo) {
-            Ok(_) => (tr.job_gc_ok.to_string(), false),
-            Err(e) => (format!("{}: {e}", tr.job_gc_failed), true),
+            Ok(_) => (tr.job_gc_ok.to_string(), false, None),
+            Err(e) => (format!("{}: {e}", tr.job_gc_failed), true, None),
         },
-        RemoteGitOp::PruneRemote { repo, name, auth } => {
-            match engine.prune_remote(&repo, &name, auth.as_ref()) {
-                Ok(_) => (format!("{} '{name}'.", tr.job_prune_remote_ok), false),
-                Err(e) => (format!("{} '{name}': {e}", tr.job_prune_remote_failed), true),
+        RemoteGitOp::PruneRemote { repo, name, acct } => {
+            let (res, refreshed) = run_git_op_with_account_refresh(engine, acct, |eng, auth| {
+                eng.prune_remote(&repo, &name, auth)
+            });
+            match res {
+                Ok(_) => (format!("{} '{name}'.", tr.job_prune_remote_ok), false, refreshed),
+                Err(e) => (
+                    format!("{} '{name}': {e}", tr.job_prune_remote_failed),
+                    true,
+                    refreshed,
+                ),
             }
         }
         RemoteGitOp::SubmoduleUpdate {
             repo,
             recursive,
             init,
-            auth,
-        } => match engine.submodule_update_with_auth(&repo, recursive, init, auth.as_ref()) {
-            Ok(_) => (tr.job_submodule_update_ok.to_string(), false),
-            Err(e) => (format!("{}: {e}", tr.job_submodule_update_failed), true),
-        },
+            acct,
+        } => {
+            let (res, refreshed) = run_git_op_with_account_refresh(engine, acct, |eng, auth| {
+                eng.submodule_update_with_auth(&repo, recursive, init, auth)
+            });
+            match res {
+                Ok(_) => (tr.job_submodule_update_ok.to_string(), false, refreshed),
+                Err(e) => (
+                    format!("{}: {e}", tr.job_submodule_update_failed),
+                    true,
+                    refreshed,
+                ),
+            }
+        }
     }
 }
 
@@ -627,5 +734,58 @@ fn resolve_conflict_theirs_fallback(
             format!("{} — {short_name}", tr.cs_git_index_staged),
             "INDEX".to_string(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn remote_git_op_refreshes_expired_oauth_token_and_retries_once() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"access_token":"fresh_git_tok","refresh_token":"fresh_git_ref","expires_in":3600}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let acct = cg_core::HostingAccount {
+            account_id: "git-refresh-test-1".to_string(),
+            kind: cg_core::HostingProviderKind::GiteaForgejo,
+            provider_name: "Gitea".to_string(),
+            host_url: format!("http://127.0.0.1:{port}"),
+            username: "dev".to_string(),
+            token: "expired_git_tok".to_string(),
+            refresh_token: "valid_git_ref".to_string(),
+            ..Default::default()
+        };
+        let mut engine = GitEngine::new();
+        let mut attempts = 0usize;
+        let (res, refreshed) = run_git_op_with_account_refresh(&mut engine, Some(acct), |_, auth| {
+            attempts += 1;
+            match auth {
+                Some(cg_git::CloneAuth::StoredToken { token, .. }) if token == "fresh_git_tok" => {
+                    Ok("fetched".to_string())
+                }
+                _ => anyhow::bail!("fatal: Authentication failed for 'https://example/repo.git/'"),
+            }
+        });
+        let _ = srv.join();
+        assert_eq!(res.expect("retry succeeds"), "fetched");
+        assert_eq!(attempts, 2);
+        let ref_acct = refreshed.expect("returns refreshed account");
+        assert_eq!(ref_acct.token, "fresh_git_tok");
+        assert_eq!(ref_acct.refresh_token, "fresh_git_ref");
     }
 }

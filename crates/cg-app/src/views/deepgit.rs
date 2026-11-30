@@ -17,6 +17,30 @@ impl CleverGitApp {
     pub(crate) fn render_deepgit_perspective(&mut self, ui: &mut egui::Ui) {
         let tr = self.config.i18n();
         let ctx = ui.ctx().clone();
+        if self.selection.deepgit_file_path.trim().is_empty() {
+            let auto_file = self
+                .selection
+                .selected_file_path
+                .clone()
+                .filter(|p| {
+                    !p.trim().is_empty()
+                        && self.snapshot.files.iter().any(|f| {
+                            &f.path == p && f.worktree_status != cg_git::FileChangeKind::Untracked
+                        })
+                })
+                .or_else(|| {
+                    self.snapshot
+                        .files
+                        .iter()
+                        .find(|f| f.worktree_status != cg_git::FileChangeKind::Untracked)
+                        .map(|f| f.path.clone())
+                })
+                .or_else(|| self.snapshot.files.first().map(|f| f.path.clone()));
+            if let Some(first_path) = auto_file {
+                self.selection.deepgit_file_path = first_path;
+                self.request_refresh_deepgit(&ctx);
+            }
+        }
         self.render_deepgit_toolbar(ui, &ctx, tr);
         ui.add_space(4.0);
 

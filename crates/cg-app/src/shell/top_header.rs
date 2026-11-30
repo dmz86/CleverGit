@@ -3,9 +3,7 @@ use eframe::egui::{self, Align, CornerRadius, FontFamily, FontId, Layout, Pos2, 
 
 use crate::app::CleverGitApp;
 use crate::icons::{UtilityIconKind, paint_arrow_down, paint_arrow_up, paint_brand_monogram, paint_repo_icon, paint_utility_icon};
-use crate::shell::activity_rail::localized_perspective_label;
 use crate::shell::shortcuts::format_primary_shortcut;
-use crate::state::{PendingConfirmAction, RepoManagerTab};
 use crate::theme::fonts::{measure_text_width, truncate_text_to_width};
 use crate::theme::palette::panel_border_color;
 use crate::theme::to_color32;
@@ -42,10 +40,70 @@ impl CleverGitApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
                         self.render_header_more_actions(ui, ctx, tr);
+                        self.render_header_undo_button(ui, ctx, tr);
                         self.render_header_remote_split_buttons(ui, ctx, tr);
                     });
                 });
             });
+    }
+
+    fn render_header_undo_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        tr: &'static I18n,
+    ) {
+        let can_undo = self
+            .undo_stack
+            .can_undo(self.config.active_repo_path.as_ref());
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::click());
+        let bg = if can_undo && resp.hovered() {
+            to_color32(self.palette.bg_elevated)
+        } else {
+            to_color32(self.palette.bg_secondary)
+        };
+        let fg = if can_undo {
+            to_color32(self.palette.text_primary)
+        } else {
+            to_color32(self.palette.text_muted)
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, panel_border_color(&self.palette)),
+            StrokeKind::Inside,
+        );
+        paint_utility_icon(
+            ui.painter(),
+            rect.center(),
+            13.0,
+            UtilityIconKind::Undo,
+            fg,
+            bg,
+        );
+        let shortcut = crate::shell::shortcuts::format_action_shortcut(
+            &self.config,
+            cg_core::ShortcutAction::UndoGit,
+        );
+        let tip = self
+            .undo_stack
+            .peek(self.config.active_repo_path.as_ref())
+            .map(|r| {
+                format!(
+                    "{}: {} ({shortcut})",
+                    tr.hdr_undo_git_action,
+                    crate::state::undo_stack::undo_op_label(r.kind, tr)
+                )
+            })
+            .unwrap_or_else(|| format!("{} ({shortcut})", tr.hdr_undo_git_action));
+        apply_accessible_button(&resp, &tip, None, can_undo);
+        if can_undo && resp.has_focus() {
+            paint_focus_ring(ui, rect, CornerRadius::same(6), &self.palette);
+        }
+        if resp.on_hover_text(tip).clicked() {
+            self.trigger_git_undo(ctx);
+        }
     }
 
     fn render_header_brand_and_menu(
@@ -57,9 +115,15 @@ impl CleverGitApp {
         let (logo_rect, _) = ui.allocate_exact_size(Vec2::new(34.0, 28.0), Sense::hover());
         paint_brand_monogram(ui.painter(), logo_rect.center(), 26.0, &self.palette);
 
-        let menu_id = ui.make_persistent_id("cg_compact_main_menu");
-        let (menu_rect, menu_resp) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::click());
-        let menu_bg = if menu_resp.hovered() {
+        let bar_id = ui.make_persistent_id("cg_compact_main_menu_bar");
+        let mut bar_state = egui::menu::BarState::load(ctx, bar_id);
+        let (menu_rect, menu_resp) = ui
+            .push_id("cg_compact_main_menu", |ui| {
+                ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::click())
+            })
+            .inner;
+        let is_open = bar_state.as_ref().is_some_and(|r| r.id == menu_resp.id);
+        let menu_bg = if is_open || menu_resp.hovered() {
             to_color32(self.palette.bg_elevated)
         } else {
             to_color32(self.palette.bg_secondary)
@@ -68,7 +132,14 @@ impl CleverGitApp {
         ui.painter().rect_stroke(
             menu_rect,
             CornerRadius::same(6),
-            Stroke::new(1.0, panel_border_color(&self.palette)),
+            Stroke::new(
+                1.0,
+                if is_open {
+                    to_color32(self.palette.accent)
+                } else {
+                    panel_border_color(&self.palette)
+                },
+            ),
             StrokeKind::Inside,
         );
         paint_utility_icon(
@@ -83,202 +154,12 @@ impl CleverGitApp {
         if menu_resp.has_focus() {
             paint_focus_ring(ui, menu_rect, CornerRadius::same(6), &self.palette);
         }
-        if menu_resp.clicked() {
-            ui.memory_mut(|m| m.toggle_popup(menu_id));
-        }
-        egui::popup_below_widget(
-            ui,
-            menu_id,
-            &menu_resp,
-            egui::PopupCloseBehavior::CloseOnClickOutside,
-            |ui| {
-                ui.set_min_width(190.0);
-                self.render_compact_menu_items(ui, ctx, tr);
-            },
-        );
+        bar_state.bar_menu(&menu_resp, |ui| {
+            ui.set_min_width(210.0);
+            self.render_compact_menu_items(ui, ctx, tr);
+        });
+        bar_state.store(ctx, bar_id);
         menu_resp.on_hover_text(tr.hdr_app_menu);
-    }
-
-    fn render_compact_menu_items(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &egui::Context,
-        tr: &'static I18n,
-    ) {
-        ui.menu_button(tr.menu_repository, |ui| {
-            if ui
-                .button(format!(
-                    "{} ({})",
-                    tr.clone_window_title,
-                    format_primary_shortcut("Shift+O")
-                ))
-                .clicked()
-            {
-                ui.close_menu();
-                self.open_clone_wizard(ctx);
-            }
-            if ui.button(tr.hdr_open_init_repo).clicked() {
-                ui.close_menu();
-                self.spawn_pick_repo_folder(ctx, true);
-            }
-            if ui.button(tr.menu_scan_folder).clicked() {
-                ui.close_menu();
-                self.spawn_pick_scan_folder(ctx);
-            }
-            ui.separator();
-            if ui.button(tr.hdr_refresh_f5).clicked() {
-                ui.close_menu();
-                self.request_refresh_repository(ctx);
-            }
-            if ui.button(tr.hdr_git_gc).clicked() {
-                ui.close_menu();
-                self.trigger_gc(ctx);
-            }
-        });
-        ui.menu_button(tr.menu_edit, |ui| {
-            if ui.button(format!("{}...", tr.prefs_title)).clicked() {
-                ui.close_menu();
-                self.modals.show_settings_modal = true;
-            }
-            if ui
-                .button(format!(
-                    "{} ({})",
-                    tr.hdr_cmd_palette_item,
-                    format_primary_shortcut("P")
-                ))
-                .clicked()
-            {
-                ui.close_menu();
-                self.modals.show_command_palette = true;
-                self.modals.command_palette_selected_idx = 0;
-            }
-        });
-        ui.menu_button(tr.menu_view, |ui| {
-            let mut changed = false;
-            changed |= ui.checkbox(&mut self.config.file_filter.recursive, tr.hdr_subdirs).changed();
-            changed |= ui.checkbox(&mut self.config.file_filter.show_unchanged, tr.hdr_show_unchanged).changed();
-            changed |= ui.checkbox(&mut self.config.file_filter.split_staged_table, tr.hdr_split_files_table).changed();
-            if changed {
-                self.mark_config_dirty(ctx);
-            }
-            ui.separator();
-            if ui.button(tr.hdr_reset_tile_layout).clicked() {
-                ui.close_menu();
-                self.layout_state.reset_tiles_requested = true;
-                self.mark_config_dirty(ctx);
-            }
-        });
-        self.render_compact_menu_git_and_window(ui, ctx, tr);
-    }
-
-    fn render_compact_menu_git_and_window(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &egui::Context,
-        tr: &'static I18n,
-    ) {
-        ui.menu_button(tr.menu_remote, |ui| {
-            if ui.button(tr.hdr_pull).clicked() {
-                ui.close_menu();
-                self.trigger_pull(ctx);
-            }
-            if ui.button(tr.hdr_sync).clicked() {
-                ui.close_menu();
-                self.trigger_sync(ctx);
-            }
-            if ui.button(tr.hdr_push).clicked() {
-                ui.close_menu();
-                self.trigger_push(ctx);
-            }
-            if ui.button(tr.hdr_fetch_all).clicked() {
-                ui.close_menu();
-                self.trigger_fetch_all(ctx);
-            }
-        });
-        ui.menu_button(tr.menu_local, |ui| {
-            if ui.button(tr.hdr_stage_all).clicked() {
-                ui.close_menu();
-                self.dispatch_stage_all(ctx);
-            }
-            if ui.button(tr.hdr_unstage_all).clicked() {
-                ui.close_menu();
-                self.dispatch_unstage_all(ctx);
-            }
-            if ui.button(format!("{}...", tr.tb_index_editor)).clicked() {
-                ui.close_menu();
-                if let Some(p) = self.selection.selected_file_path.clone() {
-                    self.request_load_into_index_editor(ctx, &p);
-                }
-                self.modals.show_index_editor_modal = true;
-            }
-            ui.separator();
-            let default_br = self.default_workflow_target_branch();
-            if ui.button(format!("{}...", tr.dlg_merge_title)).clicked() {
-                ui.close_menu();
-                self.modals.workflows.merge.open_for(&default_br);
-            }
-            if ui.button(format!("{}...", tr.dlg_rebase_title)).clicked() {
-                ui.close_menu();
-                self.modals.workflows.rebase.open_for(&default_br);
-            }
-            if ui.button(format!("{}...", tr.dlg_irebase_title)).clicked() {
-                ui.close_menu();
-                let base = self.default_irebase_base();
-                self.request_open_interactive_rebase(ctx, &base);
-            }
-            if ui.button(format!("{}...", tr.gf_title)).clicked() {
-                ui.close_menu();
-                self.modals.workflows.git_flow.open = true;
-            }
-            ui.separator();
-            ui.menu_button(tr.mgr_title, |ui| {
-                for (lbl, tab) in [
-                    (tr.mgr_tab_remotes, RepoManagerTab::Remotes),
-                    (tr.mgr_tab_worktrees, RepoManagerTab::Worktrees),
-                    (tr.mgr_tab_submodules, RepoManagerTab::Submodules),
-                    (tr.mgr_tab_reflog, RepoManagerTab::Reflog),
-                ] {
-                    if ui.button(lbl).clicked() {
-                        ui.close_menu();
-                        self.open_repo_manager_tab(ctx, tab);
-                    }
-                }
-            });
-            ui.separator();
-            if ui.button(tr.hdr_undo_last_commit).clicked() {
-                ui.close_menu();
-                if let Some(repo) = self.config.active_repo_path.clone() {
-                    self.request_confirmation(PendingConfirmAction::UndoLastCommit { repo });
-                }
-            }
-        });
-        ui.menu_button(tr.menu_window, |ui| {
-            for persp in [
-                WindowPerspective::WorkingTree,
-                WindowPerspective::LogGraph,
-                WindowPerspective::Standard,
-                WindowPerspective::ConflictSolver,
-                WindowPerspective::DeepGit,
-                WindowPerspective::Hosting,
-            ] {
-                let lbl = localized_perspective_label(persp, tr);
-                if ui
-                    .radio(
-                        self.config.active_perspective == persp,
-                        format!("{} ({})", lbl, persp.shortcut_hint()),
-                    )
-                    .clicked()
-                {
-                    self.config.active_perspective = persp;
-                    self.hydrate_active_perspective(ctx);
-                    self.save_config_async();
-                    ui.close_menu();
-                }
-            }
-        });
-        ui.menu_button(tr.menu_help, |ui| {
-            ui.label("CleverGit 2.0");
-        });
     }
 
     fn render_repo_switcher_pill(
@@ -594,7 +475,7 @@ impl CleverGitApp {
 
     fn estimate_right_header_group_width(&self, ui: &egui::Ui, tr: &'static I18n) -> f32 {
         let font = FontId::new(11.5, FontFamily::Proportional);
-        let mut total = 34.0;
+        let mut total = 67.0;
         for lbl in [tr.hdr_pull, tr.hdr_sync, tr.hdr_push, tr.hdr_stash] {
             let w = (22.0 + measure_text_width(ui, font.clone(), lbl) + 10.0).max(52.0) + 16.0;
             total += w + 5.0;

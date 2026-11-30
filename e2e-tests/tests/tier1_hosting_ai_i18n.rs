@@ -166,6 +166,7 @@ fn t1_f19_oauth2_token_refresh_and_pagination_via_shared_agent() {
     .unwrap();
 
     let mut acct = mock_account(HostingProviderKind::SelfHostedGit, &server.base_url());
+    acct.refresh_token = "old_ref".to_string();
     let prs = HostingIntegration::fetch_pull_requests(&acct, "org/app").unwrap();
     assert_eq!(prs.len(), 2, "pagination must follow Link rel=next to page 2");
     let refreshed = HostingIntegration::refresh_oauth_token(&mut acct, "cid", "csec").unwrap();

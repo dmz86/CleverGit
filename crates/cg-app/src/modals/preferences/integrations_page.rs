@@ -369,32 +369,80 @@ impl CleverGitApp {
     }
 
     fn render_pref_spell_and_ai_templates(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        self.render_pref_spell_checker(ui, ctx);
+        ui.separator();
+        self.render_pref_ai_templates(ui, ctx);
+    }
+
+    fn render_pref_spell_checker(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let tr = self.config.i18n();
         let muted = to_color32(self.palette.text_muted);
+        let gui_lang = self.config.language.resolve();
 
         ui.label(RichText::new(tr.pref_spell_checker).strong().size(14.0));
         ui.horizontal_wrapped(|ui| {
             if ui
-                .checkbox(&mut self.config.spell_check.enabled, "Enable Commit Message Spell Check")
+                .checkbox(&mut self.config.spell_check.enabled, tr.pref_spell_enable)
                 .changed()
             {
+                self.parity
+                    .refresh_spell_checker(&self.config.spell_check, gui_lang);
                 self.mark_config_dirty(ctx);
             }
-            ui.label("Hunspell .dic Path (optional):");
+            ui.label(tr.pref_spell_lang_mode);
+            let cur_lbl = spell_lang_mode_label(self.config.spell_check.language_mode, tr);
+            egui::ComboBox::from_id_salt("pref_spell_lang_mode_cb")
+                .selected_text(cur_lbl)
+                .show_ui(ui, |ui| {
+                    for &mode in cg_core::SpellCheckLanguageMode::all() {
+                        let lbl = spell_lang_mode_label(mode, tr);
+                        if ui
+                            .selectable_value(
+                                &mut self.config.spell_check.language_mode,
+                                mode,
+                                lbl,
+                            )
+                            .changed()
+                        {
+                            self.parity
+                                .refresh_spell_checker(&self.config.spell_check, gui_lang);
+                            self.mark_config_dirty(ctx);
+                        }
+                    }
+                });
+        });
+
+        let resolved_is_ja = self.config.spell_check.language_mode.resolve(gui_lang)
+            == Some(cg_core::AppLanguage::Japanese)
+            && self.config.spell_check.custom_dic_path.trim().is_empty();
+        if self.parity.spell_checker.is_auto_disabled_for_language() || resolved_is_ja {
+            ui.label(
+                RichText::new(tr.pref_spell_ja_auto_disabled)
+                    .small()
+                    .color(muted),
+            );
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr.pref_spell_dic_path);
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut self.config.spell_check.custom_dic_path)
                         .hint_text("/usr/share/hunspell/en_US.dic")
-                        .desired_width(220.0),
+                        .desired_width(240.0),
                 )
                 .changed()
             {
-                self.parity.refresh_spell_checker(&self.config.spell_check);
+                self.parity
+                    .refresh_spell_checker(&self.config.spell_check, gui_lang);
                 self.mark_config_dirty(ctx);
             }
         });
+    }
 
-        ui.separator();
+    fn render_pref_ai_templates(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let tr = self.config.i18n();
+        let muted = to_color32(self.palette.text_muted);
 
         ui.label(RichText::new(tr.pref_ask_ai_templates).strong().size(14.0));
         ui.label(
@@ -441,5 +489,20 @@ impl CleverGitApp {
                 self.mark_config_dirty(ctx);
             }
         });
+    }
+}
+
+fn spell_lang_mode_label(mode: cg_core::SpellCheckLanguageMode, tr: &cg_core::I18n) -> String {
+    match mode {
+        cg_core::SpellCheckLanguageMode::FollowGui => tr.pref_spell_lang_follow_gui.to_string(),
+        cg_core::SpellCheckLanguageMode::Disabled => tr.pref_spell_lang_disabled.to_string(),
+        cg_core::SpellCheckLanguageMode::Specific(lang) => {
+            format!(
+                "{}: {} ({})",
+                tr.pref_spell_lang_specific,
+                lang.native_name(),
+                lang.code()
+            )
+        }
     }
 }

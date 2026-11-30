@@ -63,6 +63,7 @@ impl CleverGitApp {
                         && !self.hosting_ui.hosting_wizard_verified
                     {
                         let draft = HostingAccount {
+                            account_id: String::new(),
                             kind: self.hosting_ui.hosting_wizard_kind,
                             provider_name: self.hosting_ui.hosting_wizard_kind.label().to_string(),
                             host_url: self.hosting_ui.hosting_wizard_host_url.trim().to_string(),
@@ -133,10 +134,14 @@ impl CleverGitApp {
                         .clicked()
                     {
                         let host = self.hosting_ui.hosting_wizard_host_url.clone();
-                        self.spawn_hosting_oauth_flow(ctx, kind, host);
+                        let edit_idx = self.hosting_ui.hosting_wizard_edit_idx;
+                        self.spawn_hosting_oauth_flow_for_account(ctx, edit_idx, kind, host, true);
                     }
                     if hosting_busy {
                         ui.spinner();
+                        if ui.small_button(tr.clone_btn_cancel).clicked() {
+                            self.cancel_hosting_job();
+                        }
                     }
                 });
                 ui.add_space(6.0);

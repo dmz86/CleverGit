@@ -1,13 +1,16 @@
 pub(crate) mod binary_preview;
+pub(crate) mod binary_preview_model;
 pub(crate) mod dag_canvas;
 pub(crate) mod diff_search;
 pub(crate) mod file_table;
+pub(crate) mod image_diff;
 pub(crate) mod markdown;
 pub(crate) mod split_button;
 pub(crate) mod splitter;
 #[cfg(test)]
 mod tests;
 pub(crate) mod virtual_diff;
+pub(crate) mod virtual_diff_text;
 
 use cg_core::ThemePalette;
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind};

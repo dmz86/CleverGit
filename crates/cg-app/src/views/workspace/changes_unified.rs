@@ -248,7 +248,9 @@ impl CleverGitApp {
             for r_idx in row_range {
                 match self.caches.unified_diff_rows.rows[r_idx] {
                     UnifiedDiffRow::HunkHeader { hunk_idx } => {
-                        self.paint_unified_hunk_header(ui, hunk_idx, &mut pending_patch);
+                        ui.push_id(("unified_hunk_hdr", hunk_idx), |ui| {
+                            self.paint_unified_hunk_header(ui, hunk_idx, &mut pending_patch);
+                        });
                     }
                     UnifiedDiffRow::Line { hunk_idx, line_idx } => {
                         self.paint_unified_diff_line(
@@ -267,6 +269,15 @@ impl CleverGitApp {
             }
         });
 
+        self.apply_unified_patch_action(&ctx, pending_patch);
+    }
+
+    pub(crate) fn apply_unified_patch_action(
+        &mut self,
+        ctx: &egui::Context,
+        pending_patch: Option<(String, bool, bool)>,
+    ) {
+        let tr = self.config.i18n();
         if let Some((patch, reverse_index, discard_wt)) = pending_patch
             && let Some(repo) = self.config.active_repo_path.clone()
         {
@@ -280,7 +291,7 @@ impl CleverGitApp {
                     tr.changes_stage_hunk_btn
                 };
                 self.dispatch_local_git_action(
-                    &ctx,
+                    ctx,
                     LocalGitOp::ApplyPatchToIndex {
                         repo,
                         patch,
@@ -294,7 +305,7 @@ impl CleverGitApp {
         }
     }
 
-    fn paint_unified_hunk_header(
+    pub(crate) fn paint_unified_hunk_header(
         &self,
         ui: &mut egui::Ui,
         hunk_idx: usize,

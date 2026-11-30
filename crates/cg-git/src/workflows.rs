@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ActiveGitOperation, CloneAuth, CommitNode, GitEngine, ResetMode, RunGitOptions,
-    normalize_repo_rel_posix, resolve_repo_subpath, validate_clone_url, validate_ref_name,
+    normalize_repo_rel_posix, resolve_repo_leaf_no_follow, validate_clone_url, validate_ref_name,
 };
 
 /// Options for `GitEngine::merge_with_options`.
@@ -159,6 +159,9 @@ impl EphemeralRebaseEnv {
             "MSG_FILE=\"$CLEVERGIT_MSG_DIR/msg_${NEXT}.txt\"\n",
             "if [ -f \"$MSG_FILE\" ]; then\n",
             "    cp -- \"$MSG_FILE\" \"$1\"\n",
+            "else\n",
+            "    grep -v '^#' \"$1\" > \"$1.cg_clean\" || true\n",
+            "    mv -- \"$1.cg_clean\" \"$1\"\n",
             "fi\n",
         );
         #[cfg(windows)]
@@ -394,7 +397,15 @@ impl GitEngine {
     pub fn skip_active_operation(&mut self, repo: &Path) -> Result<()> {
         match Self::detect_active_operation(repo) {
             ActiveGitOperation::Rebasing => {
-                self.run_git(repo, &["-c", "core.editor=true", "rebase", "--skip"])?;
+                if Self::resolve_git_dir(repo)
+                    .join("rebase-apply")
+                    .join("applying")
+                    .exists()
+                {
+                    self.run_git(repo, &["am", "--skip"])?;
+                } else {
+                    self.run_git(repo, &["-c", "core.editor=true", "rebase", "--skip"])?;
+                }
             }
             ActiveGitOperation::CherryPicking => {
                 self.run_git(repo, &["cherry-pick", "--skip"])?;
@@ -428,7 +439,20 @@ impl GitEngine {
         if opts.no_ff && opts.ff_only {
             bail!("Cannot combine --no-ff and --ff-only merge options.");
         }
-        let mut args = vec!["-c", "core.editor=true", "merge"];
+        let mut args = vec!["-c", "core.editor=true"];
+        let custom_msg = if !opts.squash && !opts.ff_only && !opts.no_commit {
+            opts.message
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+        } else {
+            None
+        };
+        if custom_msg.is_some() {
+            args.push("-c");
+            args.push("commit.cleanup=verbatim");
+        }
+        args.push("merge");
         if opts.no_ff {
             args.push("--no-ff");
         }
@@ -441,14 +465,6 @@ impl GitEngine {
         if opts.no_commit {
             args.push("--no-commit");
         }
-        let custom_msg = if !opts.squash && !opts.ff_only && !opts.no_commit {
-            opts.message
-                .as_deref()
-                .map(str::trim)
-                .filter(|m| !m.is_empty())
-        } else {
-            None
-        };
         if let Some(msg) = custom_msg {
             args.push("-m");
             args.push(msg);
@@ -499,7 +515,7 @@ impl GitEngine {
         let head_oid = self
             .read_git_stdout_unlogged(repo, &["rev-parse", "HEAD"])
             .unwrap_or_default();
-        let format_arg = "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%ar%x1f%D%x1f%G?%x1f%s";
+        let format_arg = "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%ar%x1f%D%x1fN%x1f%s";
         let log_out = self.run_git(
             repo,
             &[
@@ -544,10 +560,16 @@ impl GitEngine {
         let mut todo_content = todo_lines.join("\n");
         todo_content.push('\n');
         let slots = build_editor_slots(items);
+        let has_custom_msg = slots.iter().any(|s| s.is_some());
         let env_guard = EphemeralRebaseEnv::create_in(&std::env::temp_dir(), &todo_content, &slots)?;
+        let args: &[&str] = if has_custom_msg {
+            &["-c", "commit.cleanup=verbatim", "rebase", "-i", "--root"]
+        } else {
+            &["rebase", "-i", "--root"]
+        };
         self.run_git_internal(
             repo,
-            &["rebase", "-i", "--root"],
+            args,
             RunGitOptions {
                 stdin_data: None,
                 extra_env: env_guard.extra_env(),
@@ -576,10 +598,16 @@ impl GitEngine {
         todo_content.push('\n');
 
         let slots = build_editor_slots(items);
+        let has_custom_msg = slots.iter().any(|s| s.is_some());
         let env_guard = EphemeralRebaseEnv::create_in(base_tmp, &todo_content, &slots)?;
+        let args: &[&str] = if has_custom_msg {
+            &["-c", "commit.cleanup=verbatim", "rebase", "-i", "--", base]
+        } else {
+            &["rebase", "-i", "--", base]
+        };
         self.run_git_internal(
             repo,
-            &["rebase", "-i", "--", base],
+            args,
             RunGitOptions {
                 stdin_data: None,
                 extra_env: env_guard.extra_env(),
@@ -592,7 +620,7 @@ impl GitEngine {
     // Full Git-Flow Lifecycle
     // =========================================================================
 
-    fn local_branch_exists(&mut self, repo: &Path, branch: &str) -> bool {
+    pub(crate) fn local_branch_exists(&mut self, repo: &Path, branch: &str) -> bool {
         self.run_git(
             repo,
             &[
@@ -1081,7 +1109,8 @@ impl GitEngine {
             .map(|p| normalize_repo_rel_posix(p))
             .collect::<Result<Vec<_>>>()?;
         for chunk in normalized.chunks(128) {
-            let mut args: Vec<&str> = Vec::with_capacity(2 + chunk.len());
+            let mut args: Vec<&str> = Vec::with_capacity(3 + chunk.len());
+            args.push("--literal-pathspecs");
             args.push("add");
             args.push("--");
             for p in chunk {
@@ -1100,19 +1129,23 @@ impl GitEngine {
             .iter()
             .map(|p| normalize_repo_rel_posix(p))
             .collect::<Result<Vec<_>>>()?;
+        let has_head = self.run_git(repo, &["rev-parse", "--verify", "HEAD"]).is_ok();
         for chunk in normalized.chunks(128) {
-            let mut restore_args: Vec<&str> = Vec::with_capacity(3 + chunk.len());
-            restore_args.push("restore");
-            restore_args.push("--staged");
-            restore_args.push("--");
-            for p in chunk {
-                restore_args.push(p.as_str());
-            }
-            if self.run_git(repo, &restore_args).is_err() {
+            if has_head {
+                let mut restore_args: Vec<&str> = Vec::with_capacity(4 + chunk.len());
+                restore_args.push("--literal-pathspecs");
+                restore_args.push("restore");
+                restore_args.push("--staged");
+                restore_args.push("--");
+                for p in chunk {
+                    restore_args.push(p.as_str());
+                }
+                self.run_git(repo, &restore_args)?;
+            } else {
                 let mut rm_args: Vec<&str> = Vec::with_capacity(4 + chunk.len());
+                rm_args.push("--literal-pathspecs");
                 rm_args.push("rm");
                 rm_args.push("--cached");
-                rm_args.push("-f");
                 rm_args.push("--");
                 for p in chunk {
                     rm_args.push(p.as_str());
@@ -1130,23 +1163,27 @@ impl GitEngine {
         let mut untracked_paths = Vec::new();
         let mut tracked_rel_paths = Vec::new();
         for (raw_path, untracked) in items {
-            let safe_full = resolve_repo_subpath(repo, raw_path)?;
+            let safe_leaf = resolve_repo_leaf_no_follow(repo, raw_path)?;
             let git_rel = normalize_repo_rel_posix(raw_path)?;
             if *untracked {
-                untracked_paths.push(safe_full);
+                untracked_paths.push(safe_leaf);
             } else {
                 tracked_rel_paths.push(git_rel);
             }
         }
-        for full in untracked_paths {
-            if full.is_dir() {
-                fs::remove_dir_all(&full)?;
-            } else if full.exists() {
-                fs::remove_file(&full)?;
+        for leaf in untracked_paths {
+            if let Ok(meta) = fs::symlink_metadata(&leaf) {
+                let ft = meta.file_type();
+                if ft.is_symlink() || ft.is_file() {
+                    fs::remove_file(&leaf)?;
+                } else if ft.is_dir() {
+                    fs::remove_dir_all(&leaf)?;
+                }
             }
         }
         for chunk in tracked_rel_paths.chunks(128) {
-            let mut args: Vec<&str> = Vec::with_capacity(2 + chunk.len());
+            let mut args: Vec<&str> = Vec::with_capacity(3 + chunk.len());
+            args.push("--literal-pathspecs");
             args.push("checkout");
             args.push("--");
             for p in chunk {

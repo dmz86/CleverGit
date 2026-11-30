@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use super::dock_layout_tests::assert_no_text_rect_intersections;
 use super::{collect_egui_text_rects, collect_egui_text_shapes};
 use crate::app::{left_sidebar_visible_for_perspective, CleverGitApp};
@@ -100,6 +102,7 @@ fn test_obsidian_shell_all_perspectives_render_cleanly_at_1024x640() {
         let cfg = WorkspaceConfig {
             active_perspective: persp,
             language: LanguagePreference::English,
+            active_repo_path: Some(PathBuf::from("/tmp/cg-shell-perspectives-test")),
             ..WorkspaceConfig::default()
         };
         let mut app = CleverGitApp::new_for_test(cfg);
@@ -587,3 +590,70 @@ fn test_preferences_hosting_account_card_no_collision_at_720px() {
         );
     }
 }
+
+#[test]
+fn test_welcome_screen_renders_cleanly_at_1024x640_across_all_languages() {
+    for lang in [
+        LanguagePreference::English,
+        LanguagePreference::Italian,
+        LanguagePreference::Spanish,
+        LanguagePreference::French,
+        LanguagePreference::German,
+        LanguagePreference::Japanese,
+    ] {
+        let mut cfg = WorkspaceConfig {
+            language: lang,
+            ..WorkspaceConfig::default()
+        };
+        cfg.repositories.push(cg_core::RepositoryEntry {
+            name: "demo-repo".to_string(),
+            path: PathBuf::from("/tmp/demo-repo"),
+            favorite: false,
+            group: None,
+        });
+        let mut app = CleverGitApp::new_for_test(cfg);
+        assert!(app.is_welcome_screen_active());
+        let ctx = egui::Context::default();
+        ctx.options_mut(|opt| opt.warn_on_id_clash = true);
+        let mut last_shapes = Vec::new();
+        for _ in 0..2 {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1024.0, 640.0),
+                    )),
+                    ..Default::default()
+                },
+                |c| app.render_obsidian_frame(c),
+            );
+            last_shapes = out.shapes;
+        }
+        assert_no_text_rect_intersections(
+            &last_shapes,
+            egui::vec2(1024.0, 640.0),
+            &[],
+            &format!("welcome-{lang:?}"),
+        );
+    }
+}
+
+#[test]
+fn test_ui_zoom_clamping_and_pref_tree_contains_tools_and_keybindings() {
+    let mut app = CleverGitApp::new_for_test(WorkspaceConfig::default());
+    let ctx = egui::Context::default();
+    app.set_ui_zoom(&ctx, 99.0);
+    assert!((app.config.ui_zoom - cg_core::MAX_UI_ZOOM).abs() < 0.001);
+    app.set_ui_zoom(&ctx, 0.1);
+    assert!((app.config.ui_zoom - cg_core::MIN_UI_ZOOM).abs() < 0.001);
+    app.set_ui_zoom(&ctx, f32::NAN);
+    assert!((app.config.ui_zoom - cg_core::DEFAULT_UI_ZOOM).abs() < 0.001);
+
+    let pages: Vec<crate::state::PreferencePage> = crate::state::PreferencePage::tree_hierarchy()
+        .iter()
+        .flat_map(|(_, ps)| ps.iter().copied())
+        .collect();
+    assert!(pages.contains(&crate::state::PreferencePage::ToolsAndIntegrations));
+    assert!(pages.contains(&crate::state::PreferencePage::Keybindings));
+}
+

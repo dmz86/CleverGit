@@ -12,9 +12,10 @@
 *.jks
 *credentials*.json
 
-# Local internal test notes
-/TEST_INFRA.md
-/TEST_READY.md
+# Local internal test & planning notes
+/PROJECT.md
+/TEST_INFRA*.md
+/TEST_READY*.md
 
 # OS / Editor
 .DS_Store

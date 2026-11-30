@@ -407,7 +407,9 @@ fn test_shortcuts_command_palette_keyboard_and_widget_info_labels() {
     assert_eq!(app.modals.command_palette_selected_idx, 1);
 
     app.modals.show_command_palette = false;
-    let mut click_app = CleverGitApp::new_for_test(en_cfg(WindowPerspective::WorkingTree));
+    let mut click_cfg = en_cfg(WindowPerspective::WorkingTree);
+    click_cfg.active_repo_path = Some(PathBuf::from("/tmp/cg-click-a11y-test"));
+    let mut click_app = CleverGitApp::new_for_test(click_cfg);
     let base_out = run_1024x640(&ctx, &mut click_app, RawInput::default());
     let rects = collect_egui_text_rects(&base_out.shapes);
 
@@ -622,4 +624,141 @@ fn test_deepgit_picker_candidates_and_single_commit_dispatch() {
         crate::views::deepgit::deepgit_picker_candidates(&files, "nonexistent").len(),
         2
     );
+}
+
+#[test]
+fn log_graph_binary_inspector_renders_without_text_overlap_at_1024x640_all_langs() {
+    use crate::state::caches::DiffPairMeta;
+    use crate::widgets::binary_preview::{
+        BinaryFormatKind, BinaryPairPreview, BinarySidePreview, DecodedImageData,
+    };
+    let commit = CommitNode {
+        oid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+        short_oid: "aaaaaaa".to_string(),
+        parents: Vec::new(),
+        author_name: "Dev".to_string(),
+        author_email: "dev@example.com".to_string(),
+        timestamp: 1_700_000_000,
+        date_relative: "now".to_string(),
+        subject: "Update binary".to_string(),
+        body: String::new(),
+        refs: Vec::new(),
+        is_head: true,
+        is_unpushed: false,
+        is_signed: false,
+    };
+    let dummy_img = |w, h| {
+        Some(DecodedImageData {
+            width: w,
+            height: h,
+            color_image: std::sync::Arc::new(egui::ColorImage::new([16, 16], egui::Color32::TRANSPARENT)),
+        })
+    };
+    let cases = [
+        ("sbs-1024", "icon.png", BinaryPairPreview {
+            path: "icon.png".to_string(),
+            old: BinarySidePreview { exists: true, byte_len: 184_320, is_truncated: false, format_kind: BinaryFormatKind::PngImage, image: dummy_img(1024, 1024), hex_lines: Vec::new() },
+            new: BinarySidePreview { exists: true, byte_len: 189_440, is_truncated: false, format_kind: BinaryFormatKind::PngImage, image: dummy_img(1024, 1024), hex_lines: Vec::new() },
+        }),
+        ("hex-mb", "archive.bin", BinaryPairPreview {
+            path: "archive.bin".to_string(),
+            old: BinarySidePreview { exists: true, byte_len: 1_234_567, is_truncated: true, format_kind: BinaryFormatKind::GenericBinary, image: None, hex_lines: vec!["00000000  89 50 4E 47 0D 0A 1A 0A  00 00 00 0D 49 48 44 52  |.PNG........IHDR|".to_string()] },
+            new: BinarySidePreview { exists: true, byte_len: 2_345_678, is_truncated: true, format_kind: BinaryFormatKind::GenericBinary, image: None, hex_lines: vec!["00000000  89 50 4E 47 0D 0A 1A 0A  00 00 00 0D 49 48 44 52  |.PNG........IHDR|".to_string()] },
+        }),
+    ];
+    let langs = [
+        LanguagePreference::English, LanguagePreference::Italian, LanguagePreference::Spanish,
+        LanguagePreference::French, LanguagePreference::German, LanguagePreference::Japanese,
+    ];
+    for (label, path, preview) in cases {
+        let meta = DiffPairMeta {
+            old_is_binary: true, new_is_binary: true, old_byte_len: preview.old.byte_len,
+            new_byte_len: preview.new.byte_len, binary_preview: Some(preview), ..Default::default()
+        };
+        for lang in langs {
+            let ctx = egui::Context::default();
+            if lang == LanguagePreference::Japanese {
+                crate::theme::fonts::setup_cjk_fonts(&ctx);
+            }
+            ctx.options_mut(|o| o.warn_on_id_clash = true);
+            let cfg = WorkspaceConfig {
+                active_perspective: WindowPerspective::LogGraph, language: lang,
+                active_repo_path: Some(PathBuf::from("/tmp/cg-bin-inspector-test")),
+                ..WorkspaceConfig::default()
+            };
+            let mut app = CleverGitApp::new_for_test(cfg);
+            app.snapshot.commits = vec![commit.clone()];
+            app.selection.selected_commit_oid = Some(commit.oid.clone());
+            app.selection.selected_commit_file_path = Some(path.to_string());
+            app.selection.selected_commit_file_meta = Some(meta.clone());
+            let _ = run_1024x640(&ctx, &mut app, RawInput::default());
+            let out = run_1024x640(&ctx, &mut app, RawInput::default());
+            let mut texts = Vec::new();
+            collect_egui_text_shapes(&out.shapes, &mut texts);
+            let clashes: Vec<_> = texts.into_iter().filter(|t| t.contains("ID clash") || t.contains("Double use of")).collect();
+            assert!(clashes.is_empty(), "ID clashes ({label}, {lang:?}): {clashes:?}");
+            let tr = app.config.i18n();
+            assert_no_text_rect_intersections(
+                &out.shapes, egui::vec2(1024.0, 640.0),
+                &[tr.diff_binary_title, tr.binary_hex_tab, tr.binary_image_tab, tr.bin_old_base, tr.bin_new_target],
+                &format!("LogGraph-BinaryInspector-{label}-{lang:?}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn status_bar_error_toast_no_overlap_at_1024x640_all_langs_and_extreme_branch() {
+    let langs = [
+        LanguagePreference::English, LanguagePreference::Italian, LanguagePreference::Spanish,
+        LanguagePreference::French, LanguagePreference::German, LanguagePreference::Japanese,
+    ];
+    for lang in langs {
+        for extreme in [false, true] {
+            let ctx = egui::Context::default();
+            if lang == LanguagePreference::Japanese {
+                crate::theme::fonts::setup_cjk_fonts(&ctx);
+            }
+            ctx.options_mut(|o| o.warn_on_id_clash = true);
+            let cfg = WorkspaceConfig {
+                active_perspective: WindowPerspective::LogGraph, language: lang,
+                active_repo_path: Some(PathBuf::from("/tmp/cg-status-toast-test")),
+                ..WorkspaceConfig::default()
+            };
+            let mut app = CleverGitApp::new_for_test(cfg);
+            if extreme {
+                app.snapshot.is_detached_head = false;
+                app.snapshot.head_branch = "feature/clevergit-2.2-daily-driver-perfection-long-branch-name".to_string();
+                app.snapshot.ahead = 999;
+                app.snapshot.behind = 888;
+                let _ = app.jobs.alloc_slot(
+                    crate::worker::JobSlot::AiOp, "AI: Explaining diff...", std::time::Duration::from_secs(30),
+                );
+            } else {
+                app.snapshot.is_detached_head = true;
+                app.snapshot.head_branch = "HEAD".to_string();
+                app.snapshot.ahead = 12;
+                app.snapshot.behind = 9;
+            }
+            app.modals.toast_is_error = true;
+            app.modals.status_toast = "Filter failed: regex parse error: unclosed group '[unclosed('".to_string();
+            let _ = run_1024x640(&ctx, &mut app, RawInput::default());
+            let out = run_1024x640(&ctx, &mut app, RawInput::default());
+            let mut texts = Vec::new();
+            collect_egui_text_shapes(&out.shapes, &mut texts);
+            let clashes: Vec<_> = texts.into_iter().filter(|t| t.contains("ID clash") || t.contains("Double use of")).collect();
+            assert!(clashes.is_empty(), "ID clashes ({lang:?}, extreme={extreme}): {clashes:?}");
+            let tr = app.config.i18n();
+            let ai_lbl = format!("AI: {}", app.config.ai.provider.label());
+            let console_lbl = format!("{} (0)", tr.status_git_console);
+            let mut req = vec![tr.status_dismiss, ai_lbl.as_str(), console_lbl.as_str()];
+            if extreme {
+                req.push(tr.ai_cancel_btn);
+            }
+            assert_no_text_rect_intersections(
+                &out.shapes, egui::vec2(1024.0, 640.0), &req,
+                &format!("StatusBar-ErrorToast-{lang:?}-extreme={extreme}"),
+            );
+        }
+    }
 }

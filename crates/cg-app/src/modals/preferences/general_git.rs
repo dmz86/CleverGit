@@ -40,6 +40,10 @@ impl CleverGitApp {
                             .radio_value(&mut self.config.language, pref, lbl)
                             .changed()
                         {
+                            self.parity.refresh_spell_checker(
+                                &self.config.spell_check,
+                                self.config.language.resolve(),
+                            );
                             self.save_config_async();
                         }
                         ui.add_space(2.0);
@@ -176,7 +180,7 @@ impl CleverGitApp {
             });
     }
 
-    pub(crate) fn render_pref_branching_stash(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn render_pref_branching_stash(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let tr = self.config.i18n();
         egui::Frame::group(ui.style())
             .inner_margin(egui::Margin::symmetric(14, 12))
@@ -218,6 +222,49 @@ impl CleverGitApp {
                     {
                         self.save_config_async();
                     }
+                });
+            });
+
+        ui.add_space(12.0);
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_min_width(ui.available_width());
+                    if ui
+                        .checkbox(&mut self.config.auto_fetch_enabled, tr.pref_auto_fetch_enable)
+                        .changed()
+                    {
+                        self.auto_fetch.reset_timer();
+                        self.save_config_async();
+                    }
+                    ui.add_space(6.0);
+                    ui.add_enabled_ui(self.config.auto_fetch_enabled, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(tr.pref_auto_fetch_interval);
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut self.config.auto_fetch_interval_mins)
+                                        .range(
+                                            cg_core::MIN_AUTO_FETCH_INTERVAL_MINS
+                                                ..=cg_core::MAX_AUTO_FETCH_INTERVAL_MINS,
+                                        )
+                                        .suffix(" min"),
+                                )
+                                .changed()
+                            {
+                                self.config.auto_fetch_interval_mins = self
+                                    .config
+                                    .auto_fetch_interval_mins
+                                    .clamp(
+                                        cg_core::MIN_AUTO_FETCH_INTERVAL_MINS,
+                                        cg_core::MAX_AUTO_FETCH_INTERVAL_MINS,
+                                    );
+                                self.auto_fetch.reset_timer();
+                                self.mark_config_dirty(ctx);
+                            }
+                        });
+                    });
                 });
             });
     }
@@ -419,13 +466,16 @@ impl CleverGitApp {
                         self.switch_active_repo(ctx, path);
                     }
                     ui.add_space(10.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui.button(tr.pref_open_console).clicked() {
                             self.modals.show_command_console_modal = true;
                         }
                         if ui.button(tr.pref_clear_recent_repos).clicked() {
                             self.config.repositories.clear();
                             self.save_config_async();
+                        }
+                        if ui.button(tr.mono_menu_item).clicked() {
+                            self.open_monorepo_scale_modal(ctx);
                         }
                     });
                 });

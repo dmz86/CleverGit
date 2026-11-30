@@ -146,6 +146,20 @@ impl CleverGitApp {
                     self.request_load_conflict_document_for_file(ctx, &target);
                 }
             }
+            cg_core::WindowPerspective::Hosting => {
+                if let Some(repo) = self.config.active_repo_path.as_ref()
+                    && !self.modals.stacks.busy
+                    && (self.modals.stacks.loaded_repo.as_ref() != Some(repo)
+                        || (self.modals.stacks.loaded_snapshot_gen != 0
+                            && self.modals.stacks.loaded_snapshot_gen
+                                != self.caches.snapshot_generation))
+                    && crate::worker::fs_watcher::resolve_git_dir_for_watch(repo)
+                        .join("clevergit-stacks.json")
+                        .is_file()
+                {
+                    self.refresh_stacks_modal(ctx);
+                }
+            }
             _ => {}
         }
     }
@@ -366,21 +380,32 @@ impl CleverGitApp {
         );
     }
 
-    pub(crate) fn resolve_remote_clone_auth(&self) -> Option<CloneAuth> {
-        let remote = self.snapshot.remotes.first()?;
+    pub(crate) fn resolve_remote_hosting_account_for(
+        &self,
+        preferred_remote: Option<&str>,
+    ) -> Option<cg_core::HostingAccount> {
+        let remote = preferred_remote
+            .and_then(|name| self.snapshot.remotes.iter().find(|r| r.name == name))
+            .or_else(|| self.snapshot.remotes.iter().find(|r| r.name == "origin"))
+            .or_else(|| self.snapshot.remotes.first())?;
         let (_, acct) = HostingIntegration::find_matching_account(
             &remote.fetch_url,
             &self.config.hosting_accounts,
         )?;
         if acct.use_for_git_https && !acct.token.trim().is_empty() {
-            Some(CloneAuth::StoredToken {
-                kind: acct.effective_kind(),
-                username: acct.username.clone(),
-                token: acct.token.clone(),
-            })
+            Some(acct.clone())
         } else {
             None
         }
+    }
+
+    pub(crate) fn resolve_remote_clone_auth(&self) -> Option<CloneAuth> {
+        self.resolve_remote_hosting_account_for(None)
+            .map(|acct| CloneAuth::StoredToken {
+                kind: acct.effective_kind(),
+                username: acct.username,
+                token: acct.token,
+            })
     }
 
     pub(crate) fn trigger_pull(&mut self, ctx: &egui::Context) {
@@ -397,7 +422,7 @@ impl CleverGitApp {
         };
         let tr = self.config.i18n();
         let autostash = self.config.auto_stash_on_pull;
-        let auth = self.resolve_remote_clone_auth();
+        let acct = self.resolve_remote_hosting_account_for(None);
         let (toast, label) = if rebase {
             (format!("{} (--rebase)...", tr.hdr_pull_rebase), tr.hdr_pull_rebase)
         } else {
@@ -411,7 +436,7 @@ impl CleverGitApp {
                 repo,
                 rebase,
                 autostash,
-                auth,
+                acct,
             },
             label,
         );
@@ -462,7 +487,7 @@ impl CleverGitApp {
             return;
         }
         let tr = self.config.i18n();
-        let auth = self.resolve_remote_clone_auth();
+        let acct = self.resolve_remote_hosting_account_for(None);
         let (toast, label) = if force_with_lease {
             (
                 format!("{} (--force-with-lease)...", tr.hdr_push_force_lease),
@@ -484,7 +509,7 @@ impl CleverGitApp {
                 repo,
                 force_with_lease,
                 push_tags,
-                auth,
+                acct,
             },
             label,
         );
@@ -500,7 +525,7 @@ impl CleverGitApp {
         let tr = self.config.i18n();
         let rebase = self.config.pull_rebase_by_default;
         let autostash = self.config.auto_stash_on_pull;
-        let auth = self.resolve_remote_clone_auth();
+        let acct = self.resolve_remote_hosting_account_for(None);
         self.modals.status_toast = format!("{}...", tr.tb_sync);
         self.modals.toast_is_error = false;
         self.jobs.dispatch_remote_op(
@@ -509,7 +534,7 @@ impl CleverGitApp {
                 repo,
                 rebase,
                 autostash,
-                auth,
+                acct,
             },
             tr.tb_sync,
         );
@@ -523,11 +548,11 @@ impl CleverGitApp {
             return;
         };
         let tr = self.config.i18n();
-        let auth = self.resolve_remote_clone_auth();
+        let acct = self.resolve_remote_hosting_account_for(None);
         self.modals.status_toast = format!("{}...", tr.hdr_fetch_all);
         self.modals.toast_is_error = false;
         self.jobs
-            .dispatch_remote_op(ctx, RemoteGitOp::FetchAll { repo, auth }, tr.hdr_fetch_all);
+            .dispatch_remote_op(ctx, RemoteGitOp::FetchAll { repo, acct }, tr.hdr_fetch_all);
     }
 
     pub(crate) fn trigger_gc(&mut self, ctx: &egui::Context) {

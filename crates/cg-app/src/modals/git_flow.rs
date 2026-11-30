@@ -2,6 +2,7 @@ use cg_core::I18n;
 use eframe::egui::{self, Align, Layout, RichText};
 
 use crate::app::CleverGitApp;
+use crate::modals::{DetachedDialogSpec, dialog_frame_colors, show_detached_dialog};
 use crate::state::GitFlowTab;
 use crate::theme::to_color32;
 use crate::worker::{LocalGitOp, MutationPostHint};
@@ -23,13 +24,23 @@ impl CleverGitApp {
         let mut pending: Option<GitFlowAction> = None;
         let gf_cfg = self.config.git_flow.clone();
         let active_branches = self.collect_git_flow_branches();
+        let colors = dialog_frame_colors(&self.palette);
 
-        egui::Window::new(tr.gf_title)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(500.0)
-            .open(&mut open)
-            .show(ctx, |ui| {
+        show_detached_dialog(
+            ctx,
+            colors,
+            DetachedDialogSpec {
+                id: "cg_git_flow_modal",
+                title: tr.gf_title,
+                default_size: [540.0, 420.0],
+                min_size: [440.0, 320.0],
+                embedded_max_size: None,
+                resizable: true,
+                show_close_x: true,
+            },
+            &mut open,
+            |vp_ctx, ui| {
+                self.render_modal_inline_error_strip(ui);
                 ui.horizontal(|ui| {
                     for (m, lbl) in [
                         (cg_core::GitFlowMode::Classic, tr.gf_mode_classic),
@@ -43,7 +54,7 @@ impl CleverGitApp {
                             if m == cg_core::GitFlowMode::Light {
                                 self.modals.workflows.git_flow.tab = GitFlowTab::Feature;
                             }
-                            self.mark_config_dirty(ctx);
+                            self.mark_config_dirty(vp_ctx);
                         }
                     }
                 });
@@ -80,7 +91,8 @@ impl CleverGitApp {
                         }
                     });
                 });
-            });
+            },
+        );
 
         if close_now || !open {
             self.modals.workflows.git_flow.open = false;

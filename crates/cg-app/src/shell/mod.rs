@@ -1,7 +1,10 @@
 pub mod activity_rail;
+pub mod cli;
+pub mod os_actions;
 pub mod repo_tabs;
 pub mod shortcuts;
 pub mod state_banner;
 pub mod status_bar;
 pub mod top_actions;
 pub mod top_header;
+pub mod top_header_menus;

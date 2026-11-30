@@ -201,13 +201,19 @@ impl ConfigSaveManager {
         if let Some(tx) = self.tx.take() {
             let (ack_tx, ack_rx) = mpsc::sync_channel(1);
             if tx.send(SaveCmd::FlushAndExit(config.clone(), ack_tx)).is_ok() {
-                let res = ack_rx
-                    .recv_timeout(Duration::from_secs(5))
-                    .unwrap_or_else(|e| Err(format!("Config flush timeout: {e}")));
-                if let Some(handle) = self.worker.take() {
-                    let _ = handle.join();
+                match ack_rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok(res) => {
+                        if let Some(handle) = self.worker.take() {
+                            let _ = handle.join();
+                        }
+                        return res;
+                    }
+                    Err(e) => {
+                        // Detach worker so a stalled OS keyring / DBus call cannot hang app exit.
+                        self.worker.take();
+                        return Err(format!("Config flush timeout: {e}"));
+                    }
                 }
-                return res;
             }
         }
         execute_save(config, &self.target)

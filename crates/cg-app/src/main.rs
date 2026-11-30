@@ -1,5 +1,6 @@
 mod app;
 mod icons;
+mod logger;
 mod modals;
 mod shell;
 mod state;
@@ -11,12 +12,32 @@ mod views;
 mod widgets;
 mod worker;
 
+use std::ffi::OsString;
+
 use app::CleverGitApp;
 use cg_core::WorkspaceConfig;
 use eframe::egui;
+use shell::cli::{apply_cli_repo_arg, check_direct_cli_flag, handle_direct_cli_exit};
+
+const APP_WINDOW_TITLE: &str = "CleverGit 2.2 — Obsidian Studio";
 
 fn main() -> eframe::Result<()> {
-    let startup_cfg = WorkspaceConfig::load();
+    let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if let Some(exit) = check_direct_cli_flag(&raw_args) {
+        handle_direct_cli_exit(exit, APP_WINDOW_TITLE);
+        return Ok(());
+    }
+
+    logger::init();
+    log::info!(
+        "CleverGit starting (log={}, DISPLAY={:?}, WAYLAND_DISPLAY={:?})",
+        logger::log_file_path().display(),
+        std::env::var_os("DISPLAY"),
+        std::env::var_os("WAYLAND_DISPLAY"),
+    );
+    let mut startup_cfg = WorkspaceConfig::load();
+    let cli_invalid_path = apply_cli_repo_arg(raw_args, &mut startup_cfg);
+
     let icon_rgba = include_bytes!("../../../assets/clevergit-icon-64.rgba").to_vec();
     let app_icon = std::sync::Arc::new(egui::IconData {
         rgba: icon_rgba,
@@ -27,7 +48,7 @@ fn main() -> eframe::Result<()> {
     let win_w = startup_cfg.layout.window_width.max(1024.0);
     let win_h = startup_cfg.layout.window_height.max(640.0);
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("CleverGit 2.0 — Obsidian Studio")
+        .with_title(APP_WINDOW_TITLE)
         .with_app_id("clevergit")
         .with_icon(app_icon)
         .with_inner_size([win_w, win_h])
@@ -40,14 +61,22 @@ fn main() -> eframe::Result<()> {
         viewport = viewport.with_position([x, y]);
     }
 
-    let native_options = eframe::NativeOptions {
+    let mut native_options = eframe::NativeOptions {
         viewport,
+        vsync: false,
         ..Default::default()
     };
+    logger::configure_display_backend(&mut native_options);
 
     eframe::run_native(
         "CleverGit",
         native_options,
-        Box::new(move |cc| Ok(Box::new(CleverGitApp::new_with_config(cc, startup_cfg)))),
+        Box::new(move |cc| {
+            Ok(Box::new(CleverGitApp::new_with_config_and_cli(
+                cc,
+                startup_cfg,
+                cli_invalid_path,
+            )))
+        }),
     )
 }

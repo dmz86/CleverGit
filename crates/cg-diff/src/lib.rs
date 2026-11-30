@@ -639,16 +639,46 @@ impl FileDiffDocument {
         (left, right)
     }
 
+    fn format_git_patch_path(prefix: &str, path: &str) -> String {
+        let full = format!("{prefix}{path}");
+        let needs_quote = full
+            .bytes()
+            .any(|b| matches!(b, b'"' | b'\\' | b'\t' | b'\n' | b'\r' | 0x00..=0x1f | 0x7f));
+        if !needs_quote {
+            return full;
+        }
+        let mut out = String::with_capacity(full.len() + 4);
+        out.push('"');
+        for ch in full.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\t' => out.push_str("\\t"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\x07' => out.push_str("\\a"),
+                '\x08' => out.push_str("\\b"),
+                '\x0b' => out.push_str("\\v"),
+                '\x0c' => out.push_str("\\f"),
+                c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+                    out.push_str(&format!("\\{:03o}", c as u32));
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+
     fn patch_headers(&self, new_file: bool, deleted_file: bool) -> (String, String) {
+        let a_path = Self::format_git_patch_path("a/", &self.file_path);
+        let b_path = Self::format_git_patch_path("b/", &self.file_path);
         if new_file {
-            ("--- /dev/null\n".to_string(), format!("+++ b/{}\n", self.file_path))
+            ("--- /dev/null\n".to_string(), format!("+++ {b_path}\n"))
         } else if deleted_file {
-            (format!("--- a/{}\n", self.file_path), "+++ /dev/null\n".to_string())
+            (format!("--- {a_path}\n"), "+++ /dev/null\n".to_string())
         } else {
-            (
-                format!("--- a/{}\n", self.file_path),
-                format!("+++ b/{}\n", self.file_path),
-            )
+            (format!("--- {a_path}\n"), format!("+++ {b_path}\n"))
         }
     }
 
@@ -1412,7 +1442,9 @@ impl ThreeWayMergeDocument {
         right_text: &str,
         has_markers: bool,
     ) -> Self {
+        let has_stage_blobs = !left_text.is_empty() || !right_text.is_empty();
         if has_markers
+            && !has_stage_blobs
             && center_text.lines().any(|raw| {
                 Self::is_marker_with_opt_label(raw.trim_end_matches('\r'), "<<<<<<<").is_some()
             })
@@ -1424,9 +1456,26 @@ impl ThreeWayMergeDocument {
             return doc;
         }
 
+        let parsed_wt_conflicts: Vec<ConflictRegion> = if has_markers {
+            Self::parse_conflicted_text(file_path, center_text)
+                .segments
+                .into_iter()
+                .filter_map(|seg| match seg {
+                    MergeSegment::Conflict(c) => Some(c),
+                    MergeSegment::Clean(_) => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let base_lines = Self::split_plain_lines(base_text);
         let left_lines = Self::split_plain_lines(left_text);
-        let center_lines = Self::split_plain_lines(center_text);
+        let center_lines = if has_markers {
+            left_lines.clone()
+        } else {
+            Self::split_plain_lines(center_text)
+        };
         let right_lines = Self::split_plain_lines(right_text);
 
         let n_b = base_lines.len();
@@ -1458,24 +1507,37 @@ impl ThreeWayMergeDocument {
 
         let left_eq = map_base_eq(&left_lines);
         let right_eq = map_base_eq(&right_lines);
-        let center_eq = map_base_eq(&center_lines);
+        let center_eq = if has_markers {
+            left_eq.clone()
+        } else {
+            map_base_eq(&center_lines)
+        };
 
         let mut segments = Vec::new();
         let mut current_clean = Vec::new();
         let mut conflict_id = 0usize;
+        let mut unresolved_wt_idx = 0usize;
 
         let mut next_b = 0usize;
         let mut next_l = 0usize;
         let mut next_r = 0usize;
         let mut next_c = 0usize;
 
-        let emit_span = |b_range: std::ops::Range<usize>,
-                         l_range: std::ops::Range<usize>,
-                         r_range: std::ops::Range<usize>,
-                         c_range: std::ops::Range<usize>,
-                         segments: &mut Vec<MergeSegment>,
-                         current_clean: &mut Vec<String>,
-                         conflict_id: &mut usize| {
+        let encode_custom_lines = |lines: &[String]| -> ConflictChoice {
+            if lines.len() == 1 && lines[0].is_empty() {
+                ConflictChoice::Custom("\r".to_string())
+            } else {
+                ConflictChoice::Custom(lines.join("\n"))
+            }
+        };
+
+        let mut emit_span = |b_range: std::ops::Range<usize>,
+                             l_range: std::ops::Range<usize>,
+                             r_range: std::ops::Range<usize>,
+                             c_range: std::ops::Range<usize>,
+                             segments: &mut Vec<MergeSegment>,
+                             current_clean: &mut Vec<String>,
+                             conflict_id: &mut usize| {
             let b_slice = &base_lines[b_range.start.min(n_b)..b_range.end.min(n_b)];
             let l_slice = &left_lines[l_range.start.min(n_l)..l_range.end.min(n_l)];
             let r_slice = &right_lines[r_range.start.min(n_r)..r_range.end.min(n_r)];
@@ -1491,44 +1553,80 @@ impl ThreeWayMergeDocument {
             }
 
             let choice = if l_slice != b_slice && r_slice == b_slice {
-                if c_slice != b_slice && c_slice != l_slice {
-                    ConflictChoice::Custom(c_slice.join("\n"))
+                if !has_markers && c_slice != b_slice && c_slice != l_slice {
+                    encode_custom_lines(c_slice)
                 } else {
                     ConflictChoice::TakeOurs
                 }
             } else if r_slice != b_slice && l_slice == b_slice {
-                if c_slice != b_slice && c_slice != r_slice {
-                    ConflictChoice::Custom(c_slice.join("\n"))
+                if !has_markers && c_slice != b_slice && c_slice != r_slice {
+                    encode_custom_lines(c_slice)
                 } else {
                     ConflictChoice::TakeTheirs
                 }
             } else if l_slice == r_slice && l_slice != b_slice {
-                if c_slice != b_slice && c_slice != l_slice {
-                    ConflictChoice::Custom(c_slice.join("\n"))
+                if !has_markers && c_slice != b_slice && c_slice != l_slice {
+                    encode_custom_lines(c_slice)
                 } else {
                     ConflictChoice::TakeOurs
                 }
-            } else if l_slice == b_slice && r_slice == b_slice && c_slice != b_slice {
-                ConflictChoice::Custom(c_slice.join("\n"))
+            } else if !has_markers && l_slice == b_slice && r_slice == b_slice && c_slice != b_slice
+            {
+                encode_custom_lines(c_slice)
             } else {
                 ConflictChoice::Unresolved
             };
 
             *conflict_id += 1;
-            let wt_ours = if c_slice != l_slice || !has_markers {
-                c_slice.to_vec()
-            } else {
-                l_slice.to_vec()
-            };
+            let (wt_ours, wt_theirs, eff_ours_lbl, eff_theirs_lbl) =
+                if matches!(choice, ConflictChoice::Unresolved) && has_markers {
+                    let idx = unresolved_wt_idx;
+                    unresolved_wt_idx += 1;
+                    if let Some(parsed) = parsed_wt_conflicts.get(idx) {
+                        (
+                            parsed.working_tree_ours_lines.clone(),
+                            parsed.working_tree_theirs_lines.clone(),
+                            if ours_label.is_empty() {
+                                parsed.ours_label.clone()
+                            } else {
+                                ours_label.to_string()
+                            },
+                            if theirs_label.is_empty() {
+                                parsed.theirs_label.clone()
+                            } else {
+                                theirs_label.to_string()
+                            },
+                        )
+                    } else {
+                        (
+                            l_slice.to_vec(),
+                            r_slice.to_vec(),
+                            ours_label.to_string(),
+                            theirs_label.to_string(),
+                        )
+                    }
+                } else {
+                    let wt_o = if !has_markers && c_slice != l_slice {
+                        c_slice.to_vec()
+                    } else {
+                        l_slice.to_vec()
+                    };
+                    (
+                        wt_o,
+                        r_slice.to_vec(),
+                        ours_label.to_string(),
+                        theirs_label.to_string(),
+                    )
+                };
             segments.push(MergeSegment::Conflict(ConflictRegion {
                 id: *conflict_id,
-                ours_label: ours_label.to_string(),
-                theirs_label: theirs_label.to_string(),
+                ours_label: eff_ours_lbl,
+                theirs_label: eff_theirs_lbl,
                 ours_lines: l_slice.to_vec(),
                 working_tree_ours_lines: wt_ours,
                 base_lines: b_slice.to_vec(),
                 theirs_lines: r_slice.to_vec(),
-                working_tree_theirs_lines: r_slice.to_vec(),
+                working_tree_theirs_lines: wt_theirs,
                 choice,
                 has_markers,
             }));
@@ -1908,14 +2006,26 @@ impl ThreeWayMergeDocument {
             });
         }
 
-        let merged = self.render_merged_output();
-        for (idx, raw_line) in merged.split('\n').enumerate() {
-            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-            if is_conflict_marker_line(line) {
-                return Err(ConflictStageValidationError::RemainingMarkers {
-                    line_no: idx + 1,
-                    marker: line.to_string(),
-                });
+        let mut line_no = 1usize;
+        for seg in &self.segments {
+            match seg {
+                MergeSegment::Clean(lines) => {
+                    line_no += lines.len();
+                }
+                MergeSegment::Conflict(c) => {
+                    let resolved = c.resolved_lines();
+                    if matches!(c.choice, ConflictChoice::Custom(_)) {
+                        for (offset, line) in resolved.iter().enumerate() {
+                            if is_conflict_marker_line(line) {
+                                return Err(ConflictStageValidationError::RemainingMarkers {
+                                    line_no: line_no + offset,
+                                    marker: line.clone(),
+                                });
+                            }
+                        }
+                    }
+                    line_no += resolved.len();
+                }
             }
         }
 
@@ -2242,6 +2352,7 @@ impl DeepGitEngine {
         let raw = match engine.run_git(
             repo,
             &[
+                "--literal-pathspecs",
                 "-c",
                 "core.quotePath=false",
                 "blame",
@@ -3417,6 +3528,126 @@ mod tests {
             );
         } else {
             panic!("expected LinePair");
+        }
+    }
+
+    #[test]
+    fn test_from_three_versions_with_markers_and_stage_blobs_preserves_base_lines() {
+        let base = "header\noriginal base line\nfooter\n";
+        let left = "header\nours modified line\nfooter\n";
+        let right = "header\ntheirs modified line\nfooter\n";
+        let center_wt = "header\n<<<<<<< HEAD\nours modified line\n=======\ntheirs modified line\n>>>>>>> feature\nfooter\n";
+
+        let doc = ThreeWayMergeDocument::from_three_versions(
+            "README.md",
+            "HEAD (ours)",
+            "Working Tree",
+            "feature (theirs)",
+            "HEAD",
+            "feature",
+            base,
+            left,
+            center_wt,
+            right,
+            true,
+        );
+        assert_eq!(doc.unresolved_conflicts(), 1);
+        let region = doc.conflict_region(1).expect("conflict 1");
+        assert_eq!(region.base_lines, vec!["original base line"]);
+        assert_eq!(region.ours_lines, vec!["ours modified line"]);
+        assert_eq!(region.theirs_lines, vec!["theirs modified line"]);
+
+        let proj_with_base = doc.project_panes(1, true);
+        assert!(
+            proj_with_base
+                .center_lines
+                .iter()
+                .any(|l| l.text == "original base line"),
+            "Show Base must render base_lines from stage :1: even when conflictStyle is merge"
+        );
+    }
+
+    #[test]
+    fn test_validate_for_stage_allows_rst_headings_in_clean_and_ours_theirs_and_preserves_single_blank_line() {
+        let base = "Title\n=======\nbody_base\n";
+        let left = "Title\n=======\n<<<<<<< test literal in ours\n";
+        let right = "Title\n=======\nbody_theirs\n";
+        let mut doc = ThreeWayMergeDocument::from_three_versions(
+            "doc.rst",
+            "ours",
+            "center",
+            "theirs",
+            "HEAD",
+            "feat",
+            base,
+            left,
+            left,
+            right,
+            false,
+        );
+        assert_eq!(doc.unresolved_conflicts(), 1);
+        doc.set_conflict_choice(1, ConflictChoice::TakeOurs);
+        assert!(
+            doc.validate_for_stage().is_ok(),
+            "Clean RST ======= and TakeOurs literal <<<<<<< must not be rejected by validate_for_stage"
+        );
+
+        // Single blank line in center_text (3-way compare) must not be dropped
+        let blank_doc = ThreeWayMergeDocument::from_three_versions(
+            "blank.txt",
+            "ours",
+            "center",
+            "theirs",
+            "HEAD",
+            "Index",
+            "top\nold_middle\nbottom\n",
+            "top\nold_middle\nbottom\n",
+            "top\n\nbottom\n",
+            "top\nold_middle\nbottom\n",
+            false,
+        );
+        assert_eq!(blank_doc.render_merged_output(), "top\n\nbottom\n");
+    }
+
+    #[test]
+    fn test_patch_headers_c_quotes_quotes_tabs_and_backslashes() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let repo = dir.path();
+        let mut engine = init_repo(repo);
+
+        #[cfg(unix)]
+        let tricky_names = ["quote \"file\".txt", "tab\tfile.txt", "back\\slash.txt"];
+        #[cfg(not(unix))]
+        let tricky_names = ["quote_file.txt"];
+
+        for name in tricky_names {
+            std::fs::write(repo.join(name), "line 1\nline 2\n").expect("write initial");
+        }
+        engine.run_git(repo, &["add", "-A"]).expect("git add");
+        engine.commit(repo, "init tricky", false, false, false).expect("commit");
+
+        for name in tricky_names {
+            std::fs::write(repo.join(name), "line 1\nline 2 updated\n").expect("write updated");
+            let doc = FileDiffDocument::compute(
+                name,
+                "line 1\nline 2\n",
+                "line 1\nline 2 updated\n",
+                3,
+            );
+            let patch = doc.build_hunk_patch(0).expect("hunk patch");
+            if name.contains(['"', '\\', '\t']) {
+                assert!(
+                    patch.starts_with("--- \"a/"),
+                    "expected C-quoted patch header for {name:?}, got:\n{patch}"
+                );
+            }
+            engine
+                .apply_patch_to_index(repo, &patch, false)
+                .unwrap_or_else(|e| panic!("git apply failed for {name:?}: {e}\npatch:\n{patch}"));
+            assert_eq!(
+                engine.run_git(repo, &["show", &format!(":{name}")]).unwrap(),
+                "line 1\nline 2 updated\n"
+            );
         }
     }
 }

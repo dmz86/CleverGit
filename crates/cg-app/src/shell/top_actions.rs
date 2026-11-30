@@ -48,8 +48,15 @@ impl CleverGitApp {
         ctx: &egui::Context,
         tr: &'static I18n,
     ) {
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::click());
-        let bg = if resp.hovered() {
+        let bar_id = ui.make_persistent_id("hdr_more_actions_bar");
+        let mut bar_state = egui::menu::BarState::load(ctx, bar_id);
+        let (rect, resp) = ui
+            .push_id("hdr_more_actions_btn", |ui| {
+                ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::click())
+            })
+            .inner;
+        let is_open = bar_state.as_ref().is_some_and(|r| r.id == resp.id);
+        let bg = if is_open || resp.hovered() {
             to_color32(self.palette.bg_elevated)
         } else {
             to_color32(self.palette.bg_secondary)
@@ -58,7 +65,14 @@ impl CleverGitApp {
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(6),
-            Stroke::new(1.0, panel_border_color(&self.palette)),
+            Stroke::new(
+                1.0,
+                if is_open {
+                    to_color32(self.palette.accent)
+                } else {
+                    panel_border_color(&self.palette)
+                },
+            ),
             StrokeKind::Inside,
         );
         paint_utility_icon(
@@ -73,10 +87,6 @@ impl CleverGitApp {
         if resp.has_focus() {
             paint_focus_ring(ui, rect, CornerRadius::same(6), &self.palette);
         }
-        let popup_id = ui.make_persistent_id("hdr_more_actions_popup");
-        if resp.clicked() {
-            ui.memory_mut(|m| m.toggle_popup(popup_id));
-        }
         let has_sel =
             self.selection.selected_file_path.is_some() || !self.selection.selected_file_paths.is_empty();
         let branch_targets = self.collect_more_actions_branches();
@@ -87,64 +97,59 @@ impl CleverGitApp {
         let mut open_irebase = false;
         let mut open_manager_tab: Option<RepoManagerTab> = None;
 
-        egui::popup_below_widget(
-            ui,
-            popup_id,
-            &resp,
-            egui::PopupCloseBehavior::CloseOnClickOutside,
-            |ui| {
-                ui.set_min_width(210.0);
-                if ui.add_enabled(has_sel, egui::Button::new(tr.tb_stage)).clicked() {
-                    self.dispatch_stage_selected(ctx);
-                    ui.close_menu();
-                }
-                if ui.add_enabled(has_sel, egui::Button::new(tr.tb_index_editor)).clicked()
-                    && let Some(p) = self.selection.selected_file_path.clone()
-                {
-                    self.request_load_into_index_editor(ctx, &p);
-                    self.modals.show_index_editor_modal = true;
-                    ui.close_menu();
-                }
-                if ui.add_enabled(has_sel, egui::Button::new(tr.tb_unstage)).clicked() {
-                    self.dispatch_unstage_selected(ctx);
-                    ui.close_menu();
-                }
-                if ui.add_enabled(has_sel, egui::Button::new(tr.tb_discard)).clicked() {
-                    self.confirm_discard_selected();
-                    ui.close_menu();
-                }
-                ui.separator();
-                render_more_actions_branch_ops(
-                    ui,
-                    tr,
-                    &branch_targets,
-                    &mut merge_target,
-                    &mut rebase_target,
-                    &mut open_merge_opts,
-                    &mut open_rebase_opts,
-                    &mut open_irebase,
-                );
-                if ui.button(format!("{}...", tr.gf_title)).clicked() {
-                    self.modals.workflows.git_flow.open = true;
-                    ui.close_menu();
-                }
-                self.render_more_actions_parity_items(ui, ctx, tr);
-                ui.separator();
-                ui.menu_button(tr.mgr_title, |ui| {
-                    for (lbl, tab) in [
-                        (tr.mgr_tab_remotes, RepoManagerTab::Remotes),
-                        (tr.mgr_tab_worktrees, RepoManagerTab::Worktrees),
-                        (tr.mgr_tab_submodules, RepoManagerTab::Submodules),
-                        (tr.mgr_tab_reflog, RepoManagerTab::Reflog),
-                    ] {
-                        if ui.button(lbl).clicked() {
-                            open_manager_tab = Some(tab);
-                            ui.close_menu();
-                        }
+        bar_state.bar_menu(&resp, |ui| {
+            ui.set_min_width(240.0);
+            if ui.add_enabled(has_sel, egui::Button::new(tr.tb_stage)).clicked() {
+                self.dispatch_stage_selected(ctx);
+                ui.close_menu();
+            }
+            if ui.add_enabled(has_sel, egui::Button::new(tr.tb_index_editor)).clicked()
+                && let Some(p) = self.selection.selected_file_path.clone()
+            {
+                self.request_load_into_index_editor(ctx, &p);
+                self.modals.show_index_editor_modal = true;
+                ui.close_menu();
+            }
+            if ui.add_enabled(has_sel, egui::Button::new(tr.tb_unstage)).clicked() {
+                self.dispatch_unstage_selected(ctx);
+                ui.close_menu();
+            }
+            if ui.add_enabled(has_sel, egui::Button::new(tr.tb_discard)).clicked() {
+                self.confirm_discard_selected();
+                ui.close_menu();
+            }
+            ui.separator();
+            render_more_actions_branch_ops(
+                ui,
+                tr,
+                &branch_targets,
+                &mut merge_target,
+                &mut rebase_target,
+                &mut open_merge_opts,
+                &mut open_rebase_opts,
+                &mut open_irebase,
+            );
+            if ui.button(format!("{}...", tr.gf_title)).clicked() {
+                self.modals.workflows.git_flow.open = true;
+                ui.close_menu();
+            }
+            self.render_more_actions_parity_items(ui, ctx, tr);
+            ui.separator();
+            ui.menu_button(tr.mgr_title, |ui| {
+                for (lbl, tab) in [
+                    (tr.mgr_tab_remotes, RepoManagerTab::Remotes),
+                    (tr.mgr_tab_worktrees, RepoManagerTab::Worktrees),
+                    (tr.mgr_tab_submodules, RepoManagerTab::Submodules),
+                    (tr.mgr_tab_reflog, RepoManagerTab::Reflog),
+                ] {
+                    if ui.button(lbl).clicked() {
+                        open_manager_tab = Some(tab);
+                        ui.close_menu();
                     }
-                });
-            },
-        );
+                }
+            });
+        });
+        bar_state.store(ctx, bar_id);
 
         self.apply_more_actions_result(
             ctx,
@@ -218,6 +223,22 @@ impl CleverGitApp {
                     },
                 );
             }
+            ui.close_menu();
+        }
+        if ui.button(tr.patch_menu_item).clicked() {
+            self.open_patch_dialog(ctx, crate::modals::patch_dialog::PatchDialogTab::Export);
+            ui.close_menu();
+        }
+        if ui.button(tr.stacks_menu_item).clicked() {
+            self.open_stacks_modal(ctx);
+            ui.close_menu();
+        }
+        if ui.button(tr.ssh_mgr_menu_item).clicked() {
+            self.open_ssh_keys_modal(ctx);
+            ui.close_menu();
+        }
+        if ui.button(tr.mono_menu_item).clicked() {
+            self.open_monorepo_scale_modal(ctx);
             ui.close_menu();
         }
     }

@@ -2,6 +2,7 @@ pub mod ci_connectors;
 pub use ci_connectors::*;
 mod hosting;
 mod http;
+pub use http::HttpStatusError;
 pub mod jira;
 pub use jira::*;
 mod oauth;
@@ -74,13 +75,36 @@ impl CiCheckStatus {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewComment {
+    #[serde(default)]
+    pub id: Option<u64>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub in_reply_to: Option<u64>,
+    #[serde(default)]
+    pub side: Option<String>,
     pub author: String,
     pub file_path: String,
     pub line: usize,
     pub body: String,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrReviewEvent {
+    Approve,
+    RequestChanges,
+    Comment,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InlineReviewDraft {
+    pub file_path: String,
+    pub line: usize,
+    pub side: String,
+    pub body: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,6 +239,20 @@ impl HostingIntegration {
         hosting::verify_account_connection(account)
     }
 
+    pub fn verify_or_refresh_account(
+        account: &mut HostingAccount,
+    ) -> Result<(HostingVerifyResult, bool)> {
+        oauth::verify_or_refresh_account(account)
+    }
+
+    pub fn is_unauthorized_error(err: &anyhow::Error) -> bool {
+        oauth::is_unauthorized_error(err)
+    }
+
+    pub fn is_git_auth_error(err_msg: &str) -> bool {
+        oauth::is_git_auth_error(err_msg)
+    }
+
     pub fn base64url_encode_no_pad(input: &[u8]) -> String {
         http::base64url_encode_no_pad(input)
     }
@@ -246,6 +284,22 @@ impl HostingIntegration {
             host_url,
             custom_client_id,
             custom_client_secret,
+        )
+    }
+
+    pub fn run_oauth_browser_flow_with_tokens_cancel(
+        kind: HostingProviderKind,
+        host_url: &str,
+        custom_client_id: &str,
+        custom_client_secret: &str,
+        cancel: &AtomicBool,
+    ) -> Result<(OAuthTokenBundle, HostingVerifyResult)> {
+        oauth::run_oauth_browser_flow_with_tokens_cancel(
+            kind,
+            host_url,
+            custom_client_id,
+            custom_client_secret,
+            Some(cancel),
         )
     }
 
@@ -365,6 +419,38 @@ impl HostingIntegration {
         hosting::add_pr_comment(account, repo_slug, pr_number, file_path, line, body)
     }
 
+    pub fn submit_pr_review(
+        account: &HostingAccount,
+        repo_slug: &str,
+        pr_number: u64,
+        event: PrReviewEvent,
+        body: &str,
+        inline_comments: &[InlineReviewDraft],
+    ) -> Result<()> {
+        hosting::submit_pr_review(account, repo_slug, pr_number, event, body, inline_comments)
+    }
+
+    pub fn reply_to_pr_comment(
+        account: &HostingAccount,
+        repo_slug: &str,
+        pr_number: u64,
+        thread_or_comment_id: &str,
+        body: &str,
+    ) -> Result<ReviewComment> {
+        hosting::reply_to_pr_comment(account, repo_slug, pr_number, thread_or_comment_id, body)
+    }
+
+    pub fn update_pull_request(
+        account: &HostingAccount,
+        repo_slug: &str,
+        pr_number: u64,
+        title: Option<&str>,
+        body: Option<&str>,
+        target_branch: Option<&str>,
+    ) -> Result<PullRequestItem> {
+        hosting::update_pull_request(account, repo_slug, pr_number, title, body, target_branch)
+    }
+
     pub fn fetch_pr_commits(
         account: &HostingAccount,
         repo_slug: &str,
@@ -466,6 +552,25 @@ impl HostingIntegration {
         timeout: Duration,
     ) -> Result<String> {
         oauth::accept_oauth_callback(listener, provider_label, expected_state, redirect_uri, timeout)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn accept_oauth_callback_with_cancel(
+        listener: &std::net::TcpListener,
+        provider_label: &str,
+        expected_state: &str,
+        redirect_uri: &str,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<String> {
+        oauth::accept_oauth_callback_with_cancel(
+            listener,
+            provider_label,
+            expected_state,
+            redirect_uri,
+            timeout,
+            Some(cancel),
+        )
     }
 }
 
@@ -574,10 +679,18 @@ static AI_HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 fn shared_ai_http_agent() -> &'static ureq::Agent {
     AI_HTTP_AGENT.get_or_init(|| {
         ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_connect(Duration::from_secs(5))
             .user_agent("CleverGit/26.1")
             .build()
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LlmOutputMode {
+    Prose,
+    UnwrapFences,
+    ConflictCode,
 }
 
 fn truncate_utf8_safe(s: &str, max_bytes: usize) -> &str {
@@ -709,7 +822,13 @@ impl AiAssistant {
             sys_prompt.push_str(&lang_hint);
         }
 
-        Self::call_llm_with_cancel(settings, &sys_prompt, &user_payload, cancel)
+        Self::call_llm_with_mode(
+            settings,
+            &sys_prompt,
+            &user_payload,
+            LlmOutputMode::UnwrapFences,
+            cancel,
+        )
     }
 
     pub fn reword_commit_message(
@@ -740,7 +859,13 @@ impl AiAssistant {
             reword_sys.push('\n');
             reword_sys.push_str(&lang_hint);
         }
-        Self::call_llm_with_cancel(settings, &reword_sys, current_message, cancel)
+        Self::call_llm_with_mode(
+            settings,
+            &reword_sys,
+            current_message,
+            LlmOutputMode::UnwrapFences,
+            cancel,
+        )
     }
 
     pub fn explain_diff(
@@ -763,7 +888,7 @@ impl AiAssistant {
             sys.push('\n');
             sys.push_str(&lang_hint);
         }
-        Self::call_llm_with_cancel(settings, &sys, &prompt, cancel)
+        Self::call_llm_with_mode(settings, &sys, &prompt, LlmOutputMode::Prose, cancel)
     }
 
     pub fn explain_commit(
@@ -797,7 +922,7 @@ impl AiAssistant {
             sys.push('\n');
             sys.push_str(&lang_hint);
         }
-        Self::call_llm_with_cancel(settings, &sys, &payload, cancel)
+        Self::call_llm_with_mode(settings, &sys, &payload, LlmOutputMode::Prose, cancel)
     }
 
     pub fn resolve_conflict_region(
@@ -843,7 +968,13 @@ impl AiAssistant {
             region.id, region.ours_label, region.theirs_label
         );
 
-        let resp = Self::call_llm_with_cancel(settings, &sys_prompt, &payload, cancel)?;
+        let resp = Self::call_llm_with_mode(
+            settings,
+            &sys_prompt,
+            &payload,
+            LlmOutputMode::ConflictCode,
+            cancel,
+        )?;
         let cleaned: Vec<&str> = resp
             .lines()
             .filter(|l| {
@@ -933,7 +1064,13 @@ impl AiAssistant {
             system.push('\n');
             system.push_str(&lang_hint);
         }
-        let text = Self::call_llm_with_cancel(settings, &system, &user_prompt, cancel)?;
+        let text = Self::call_llm_with_mode(
+            settings,
+            &system,
+            &user_prompt,
+            LlmOutputMode::UnwrapFences,
+            cancel,
+        )?;
         let single_line = text.lines().next().unwrap_or(&text).trim().to_string();
         Ok(single_line)
     }
@@ -950,7 +1087,13 @@ impl AiAssistant {
             system.push('\n');
             system.push_str(&lang_hint);
         }
-        Self::call_llm_with_cancel(settings, &system, rendered_prompt, cancel)
+        Self::call_llm_with_mode(
+            settings,
+            &system,
+            rendered_prompt,
+            LlmOutputMode::Prose,
+            cancel,
+        )
     }
 
     fn build_diff_summary_prompt(
@@ -1129,6 +1272,21 @@ impl AiAssistant {
             detail: e.to_string(),
         })?;
 
+        let stdout_handle = child.stdout.take().map(|mut out| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut out, &mut buf);
+                buf
+            })
+        });
+        let stderr_handle = child.stderr.take().map(|mut err| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut err, &mut buf);
+                buf
+            })
+        });
+
         let started = Instant::now();
         let timeout_dur = Duration::from_secs(timeout_secs);
         let status = loop {
@@ -1156,14 +1314,12 @@ impl AiAssistant {
             }
         };
 
-        let mut stdout_buf = Vec::new();
-        if let Some(mut out) = child.stdout.take() {
-            let _ = std::io::Read::read_to_end(&mut out, &mut stdout_buf);
-        }
-        let mut stderr_buf = Vec::new();
-        if let Some(mut err) = child.stderr.take() {
-            let _ = std::io::Read::read_to_end(&mut err, &mut stderr_buf);
-        }
+        let stdout_buf = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr_buf = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
 
         if !status.success() {
             let stderr = String::from_utf8_lossy(&stderr_buf).trim().to_string();
@@ -1203,10 +1359,11 @@ impl AiAssistant {
             sys.push('\n');
             sys.push_str(&lang_hint);
         }
-        Self::call_llm_with_cancel(
+        Self::call_llm_with_mode(
             &s,
             &sys,
             "Reply with a single short sentence confirming connection is active.",
+            LlmOutputMode::UnwrapFences,
             cancel,
         )
     }
@@ -1270,6 +1427,74 @@ impl AiAssistant {
         trimmed.to_string()
     }
 
+    /// Unwrap outer markdown code fences for conflict resolution without trimming
+    /// leading indentation on the first line of resolved code.
+    pub(crate) fn unwrap_conflict_code_fence(raw: &str) -> String {
+        let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+        let lines: Vec<&str> = normalized.lines().collect();
+        let Some(first_idx) = lines.iter().position(|l| !l.trim().is_empty()) else {
+            return String::new();
+        };
+        let last_idx = lines
+            .iter()
+            .rposition(|l| !l.trim().is_empty())
+            .unwrap_or(first_idx);
+
+        if first_idx == last_idx {
+            let single_trimmed = lines[first_idx].trim();
+            if let Some(inner) = single_trimmed
+                .strip_prefix("```")
+                .and_then(|s| s.strip_suffix("```"))
+            {
+                return inner.to_string();
+            }
+            return lines[first_idx].to_string();
+        }
+
+        let is_open_fence = |line: &str| -> bool {
+            let t = line.trim();
+            t.starts_with("```") && !t[3..].contains("```")
+        };
+        let is_close_fence = |line: &str| -> bool { line.trim() == "```" };
+
+        if is_open_fence(lines[first_idx]) {
+            let end_excl = if is_close_fence(lines[last_idx]) {
+                last_idx
+            } else {
+                last_idx + 1
+            };
+            if first_idx < end_excl {
+                return lines[first_idx + 1..end_excl].join("\n");
+            }
+            return String::new();
+        }
+
+        if let Some(rel_open) = lines[first_idx..=last_idx]
+            .iter()
+            .position(|l| is_open_fence(l))
+        {
+            let open_idx = first_idx + rel_open;
+            let close_idx = lines[open_idx + 1..=last_idx]
+                .iter()
+                .position(|l| is_close_fence(l))
+                .map(|rel| open_idx + 1 + rel)
+                .unwrap_or(last_idx + 1);
+            return lines[open_idx + 1..close_idx].join("\n");
+        }
+
+        lines[first_idx..=last_idx].join("\n")
+    }
+
+    /// Normalizes LLM output according to `mode`, applying `strip_markdown_fences` only when
+    /// `LlmOutputMode::UnwrapFences` is requested while preserving prose for explanation modes.
+    fn format_llm_output(raw: &str, mode: LlmOutputMode) -> String {
+        match mode {
+            LlmOutputMode::Prose => raw.replace("\r\n", "\n").replace('\r', "\n").trim().to_string(),
+            LlmOutputMode::UnwrapFences => Self::strip_markdown_fences(raw),
+            LlmOutputMode::ConflictCode => Self::unwrap_conflict_code_fence(raw),
+        }
+    }
+
     fn send_json_with_retry(
         provider: AiProviderKind,
         settings: &AiSettings,
@@ -1295,6 +1520,17 @@ impl AiAssistant {
 
             match req.send_json(body.clone()) {
                 Ok(resp) => {
+                    let status = resp.status();
+                    if !(200..300).contains(&status) {
+                        let raw_body = resp.into_string().unwrap_or_default();
+                        let redacted = http::redact_secret(&raw_body, api_key);
+                        let short = truncate_utf8_safe(&redacted, 400).to_string();
+                        return Err(AiError::HttpStatus {
+                            provider,
+                            status,
+                            body: short,
+                        });
+                    }
                     return resp.into_json().map_err(|e| AiError::ParseResponse {
                         provider,
                         detail: http::redact_secret(&e.to_string(), api_key),
@@ -1302,8 +1538,8 @@ impl AiAssistant {
                 }
                 Err(ureq::Error::Status(code, resp)) => {
                     let raw_body = resp.into_string().unwrap_or_default();
-                    let short = truncate_utf8_safe(&raw_body, 400).to_string();
-                    let redacted = http::redact_secret(&short, api_key);
+                    let redacted = http::redact_secret(&raw_body, api_key);
+                    let short = truncate_utf8_safe(&redacted, 400).to_string();
                     let transient = matches!(code, 429 | 502 | 503 | 504);
                     if transient && attempt + 1 < max_attempts {
                         std::thread::sleep(Duration::from_millis(200 * (attempt as u64 + 1)));
@@ -1312,7 +1548,7 @@ impl AiAssistant {
                     return Err(AiError::HttpStatus {
                         provider,
                         status: code,
-                        body: redacted,
+                        body: short,
                     });
                 }
                 Err(ureq::Error::Transport(t)) => {
@@ -1344,6 +1580,7 @@ impl AiAssistant {
         settings: &AiSettings,
         system: &str,
         user: &str,
+        mode: LlmOutputMode,
         cancel: &AtomicBool,
     ) -> std::result::Result<AiOutput, AiError> {
         if cancel.load(Ordering::Relaxed) {
@@ -1356,9 +1593,14 @@ impl AiAssistant {
             settings.model.trim()
         };
         let timeout_secs = settings.effective_timeout_secs();
-        let full_prompt = format!(
-            "Do NOT use or call any tools. Answer directly based ONLY on the text provided below.\n{system}\nOutput ONLY the requested text without markdown code blocks or extra commentary.\n\n{user}"
-        );
+        let full_prompt = match mode {
+            LlmOutputMode::Prose => format!(
+                "Do NOT use or call any tools. Answer directly based ONLY on the text provided below.\n{system}\n\n{user}"
+            ),
+            LlmOutputMode::UnwrapFences | LlmOutputMode::ConflictCode => format!(
+                "Do NOT use or call any tools. Answer directly based ONLY on the text provided below.\n{system}\nOutput ONLY the requested text without markdown code blocks or extra commentary.\n\n{user}"
+            ),
+        };
 
         let stdin_payload = serde_json::json!({
             "event": "user",
@@ -1400,6 +1642,21 @@ impl AiAssistant {
             });
         }
 
+        let stdout_handle = child.stdout.take().map(|mut out| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut out, &mut buf);
+                buf
+            })
+        });
+        let stderr_handle = child.stderr.take().map(|mut err| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut err, &mut buf);
+                buf
+            })
+        });
+
         let started = Instant::now();
         let timeout_dur = Duration::from_secs(timeout_secs);
         let status = loop {
@@ -1432,14 +1689,12 @@ impl AiAssistant {
             }
         };
 
-        let mut stdout_buf = Vec::new();
-        if let Some(mut out) = child.stdout.take() {
-            let _ = std::io::Read::read_to_end(&mut out, &mut stdout_buf);
-        }
-        let mut stderr_buf = Vec::new();
-        if let Some(mut err) = child.stderr.take() {
-            let _ = std::io::Read::read_to_end(&mut err, &mut stderr_buf);
-        }
+        let stdout_buf = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr_buf = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
 
         if !status.success() {
             let stderr = String::from_utf8_lossy(&stderr_buf).trim().to_string();
@@ -1451,8 +1706,8 @@ impl AiAssistant {
         }
         let stdout = String::from_utf8_lossy(&stdout_buf);
         let extracted = Self::parse_agy_stream_json_or_plain(&stdout, &bin)?;
-        let cleaned = Self::strip_markdown_fences(&extracted);
-        if cleaned.is_empty() {
+        let cleaned = Self::format_llm_output(&extracted, mode);
+        if cleaned.trim().is_empty() {
             return Err(AiError::EmptyResponse {
                 provider: AiProviderKind::GeminiAgy,
             });
@@ -1515,17 +1770,18 @@ impl AiAssistant {
         Ok(stdout.to_string())
     }
 
-    fn call_llm_with_cancel(
+    fn call_llm_with_mode(
         settings: &AiSettings,
         system: &str,
         user: &str,
+        mode: LlmOutputMode,
         cancel: &AtomicBool,
     ) -> std::result::Result<AiOutput, AiError> {
         if cancel.load(Ordering::Relaxed) {
             return Err(AiError::Cancelled);
         }
         match settings.provider {
-            AiProviderKind::GeminiAgy => Self::call_agy_cli(settings, system, user, cancel),
+            AiProviderKind::GeminiAgy => Self::call_agy_cli(settings, system, user, mode, cancel),
             AiProviderKind::Ollama => {
                 let model = if settings.model.trim().is_empty() {
                     AiProviderKind::Ollama.default_model()
@@ -1558,8 +1814,8 @@ impl AiAssistant {
                         provider: AiProviderKind::Ollama,
                         detail: "Missing message.content or response field".to_string(),
                     })?;
-                let cleaned = Self::strip_markdown_fences(raw_text);
-                if cleaned.is_empty() {
+                let cleaned = Self::format_llm_output(raw_text, mode);
+                if cleaned.trim().is_empty() {
                     return Err(AiError::EmptyResponse {
                         provider: AiProviderKind::Ollama,
                     });
@@ -1620,8 +1876,8 @@ impl AiAssistant {
                         detail: "Missing choices[0].message.content".to_string(),
                     });
                 };
-                let cleaned = Self::strip_markdown_fences(&raw_text);
-                if cleaned.is_empty() {
+                let cleaned = Self::format_llm_output(&raw_text, mode);
+                if cleaned.trim().is_empty() {
                     return Err(AiError::EmptyResponse {
                         provider: settings.provider,
                     });
@@ -1643,7 +1899,7 @@ impl AiAssistant {
                 let url = settings.effective_chat_url();
                 let body = serde_json::json!({
                     "model": model,
-                    "max_tokens": 512,
+                    "max_tokens": 4096,
                     "system": system,
                     "messages": [
                         { "role": "user", "content": user }
@@ -1672,8 +1928,8 @@ impl AiAssistant {
                     .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
                     .collect::<Vec<_>>()
                     .join("\n");
-                let cleaned = Self::strip_markdown_fences(&joined_text);
-                if cleaned.is_empty() {
+                let cleaned = Self::format_llm_output(&joined_text, mode);
+                if cleaned.trim().is_empty() {
                     return Err(AiError::EmptyResponse {
                         provider: AiProviderKind::Anthropic,
                     });

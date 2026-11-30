@@ -2,12 +2,13 @@ use anyhow::Result;
 use cg_core::{HostingAccount, HostingProviderKind};
 
 use crate::http::{
-    AuthHeader, MAX_PAGES, extract_x_next_page, parse_next_link_header, percent_encode,
-    send_with_auth_fallback,
+    AuthHeader, MAX_PAGES, encode_url_path_segment, encode_url_path_segments, extract_x_next_page,
+    parse_next_link_header, percent_encode, send_with_auth_fallback,
 };
 use crate::{
-    CiCheckRun, CiCheckStatus, HostingVerifyResult, MergeStrategy, PrChangedFile, PrCommitItem,
-    PullRequestItem, PullRequestState, RemoteIssueItem, RemoteRepositoryItem, ReviewComment,
+    CiCheckRun, CiCheckStatus, HostingVerifyResult, InlineReviewDraft, MergeStrategy,
+    PrChangedFile, PrCommitItem, PrReviewEvent, PullRequestItem, PullRequestState, RemoteIssueItem,
+    RemoteRepositoryItem, ReviewComment,
 };
 
 fn auth_pair(kind: HostingProviderKind, token: &str) -> (AuthHeader<'_>, Option<AuthHeader<'_>>) {
@@ -162,7 +163,7 @@ pub(crate) fn fetch_pull_requests(
     repo_slug: &str,
 ) -> Result<Vec<PullRequestItem>> {
     let base = api_base.trim_end_matches('/');
-    let slug = repo_slug.trim_matches('/');
+    let slug = encode_url_path_segments(repo_slug);
     let initial_url = if matches!(kind, HostingProviderKind::GiteaForgejo | HostingProviderKind::Codeberg) {
         format!("{base}/repos/{slug}/pulls?state=all&limit=25")
     } else {
@@ -207,7 +208,7 @@ pub(crate) fn create_pull_request(
     let url = format!(
         "{}/repos/{}/pulls",
         api_base.trim_end_matches('/'),
-        repo_slug.trim_matches('/')
+        encode_url_path_segments(repo_slug)
     );
     let body = serde_json::json!({
         "title": title,
@@ -230,7 +231,7 @@ pub(crate) fn approve_pull_request(
     let url = format!(
         "{}/repos/{}/pulls/{pr_number}/reviews",
         api_base.trim_end_matches('/'),
-        repo_slug.trim_matches('/')
+        encode_url_path_segments(repo_slug)
     );
     let event = if matches!(kind, HostingProviderKind::GiteaForgejo | HostingProviderKind::Codeberg) {
         "APPROVED"
@@ -259,7 +260,7 @@ pub(crate) fn request_changes_pull_request(
     let url = format!(
         "{}/repos/{}/pulls/{pr_number}/reviews",
         api_base.trim_end_matches('/'),
-        repo_slug.trim_matches('/')
+        encode_url_path_segments(repo_slug)
     );
     let body = serde_json::json!({
         "event": "REQUEST_CHANGES",
@@ -280,7 +281,7 @@ pub(crate) fn merge_pull_request(
     let url = format!(
         "{}/repos/{}/pulls/{pr_number}/merge",
         api_base.trim_end_matches('/'),
-        repo_slug.trim_matches('/')
+        encode_url_path_segments(repo_slug)
     );
     let method_str = match strategy {
         MergeStrategy::Merge => "merge",
@@ -323,11 +324,67 @@ pub(crate) fn close_pull_request(
     let url = format!(
         "{}/repos/{}/pulls/{pr_number}",
         api_base.trim_end_matches('/'),
-        repo_slug.trim_matches('/')
+        encode_url_path_segments(repo_slug)
     );
     let body = serde_json::json!({ "state": "closed" });
     call_gh_gitea(kind, "PATCH", &url, token, Some(&body))?;
     Ok(())
+}
+
+fn parse_review_comment(c: &serde_json::Value) -> ReviewComment {
+    let id = c.get("id").and_then(|v| v.as_u64());
+    let in_reply_to = c.get("in_reply_to_id").and_then(|v| v.as_u64());
+    let thread_id = in_reply_to.or(id).map(|v| v.to_string());
+    let author = c
+        .get("user")
+        .and_then(|u| u.get("login").or_else(|| u.get("username")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("reviewer")
+        .to_string();
+    let file_path = c
+        .get("path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let new_line_num = c.get("new_line_num").and_then(|v| v.as_u64());
+    let old_line_num = c.get("old_line_num").and_then(|v| v.as_u64());
+    let line = c
+        .get("line")
+        .or_else(|| c.get("original_line"))
+        .and_then(|v| v.as_u64())
+        .or(new_line_num)
+        .or(old_line_num)
+        .unwrap_or(0) as usize;
+    let side = c
+        .get("side")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_ascii_uppercase())
+        .or_else(|| new_line_num.filter(|&n| n > 0).map(|_| "RIGHT".to_string()))
+        .or_else(|| old_line_num.filter(|&n| n > 0).map(|_| "LEFT".to_string()))
+        .or_else(|| (!file_path.is_empty()).then(|| "RIGHT".to_string()));
+    let body = c
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let created_at = c
+        .get("created_at")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(10)
+        .collect();
+    ReviewComment {
+        id,
+        thread_id,
+        in_reply_to,
+        side,
+        author,
+        file_path,
+        line,
+        body,
+        created_at,
+    }
 }
 
 pub(crate) fn fetch_pr_comments(
@@ -338,7 +395,7 @@ pub(crate) fn fetch_pr_comments(
     pr_number: u64,
 ) -> Result<Vec<ReviewComment>> {
     let base = api_base.trim_end_matches('/');
-    let slug = repo_slug.trim_matches('/');
+    let slug = encode_url_path_segments(repo_slug);
     let mut out = Vec::new();
 
     for endpoint in [
@@ -357,41 +414,7 @@ pub(crate) fn fetch_pr_comments(
             let arr: Vec<serde_json::Value> = resp.into_json()?;
             let empty_page = arr.is_empty();
             for c in arr {
-                let author = c
-                    .get("user")
-                    .and_then(|u| u.get("login").or_else(|| u.get("username")))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("reviewer")
-                    .to_string();
-                let file_path = c
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let line = c
-                    .get("line")
-                    .or_else(|| c.get("original_line"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize;
-                let body = c
-                    .get("body")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let created_at = c
-                    .get("created_at")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .chars()
-                    .take(10)
-                    .collect();
-                out.push(ReviewComment {
-                    author,
-                    file_path,
-                    line,
-                    body,
-                    created_at,
-                });
+                out.push(parse_review_comment(&c));
             }
             if empty_page {
                 break;
@@ -414,7 +437,7 @@ pub(crate) fn add_pr_comment(
     body_text: &str,
 ) -> Result<()> {
     let base = api_base.trim_end_matches('/');
-    let slug = repo_slug.trim_matches('/');
+    let slug = encode_url_path_segments(repo_slug);
     if file_path.trim().is_empty() {
         let url = format!("{base}/repos/{slug}/issues/{pr_number}/comments");
         let body = serde_json::json!({ "body": body_text });
@@ -449,6 +472,159 @@ pub(crate) fn add_pr_comment(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn submit_pr_review(
+    kind: HostingProviderKind,
+    api_base: &str,
+    token: &str,
+    repo_slug: &str,
+    pr_number: u64,
+    event: PrReviewEvent,
+    body_text: &str,
+    inline_comments: &[InlineReviewDraft],
+) -> Result<()> {
+    let base = api_base.trim_end_matches('/');
+    let slug = encode_url_path_segments(repo_slug);
+    let url = format!("{base}/repos/{slug}/pulls/{pr_number}/reviews");
+    let is_gitea = matches!(
+        kind,
+        HostingProviderKind::GiteaForgejo | HostingProviderKind::Codeberg
+    );
+    let event_str = match event {
+        PrReviewEvent::Approve => {
+            if is_gitea {
+                "APPROVED"
+            } else {
+                "APPROVE"
+            }
+        }
+        PrReviewEvent::RequestChanges => "REQUEST_CHANGES",
+        PrReviewEvent::Comment => "COMMENT",
+    };
+    let effective_body = if body_text.trim().is_empty()
+        && event == PrReviewEvent::RequestChanges
+        && inline_comments.is_empty()
+    {
+        "Changes requested via CleverGit"
+    } else {
+        body_text.trim()
+    };
+    let comments_json: Vec<serde_json::Value> = inline_comments
+        .iter()
+        .map(|draft| {
+            let line_num = draft.line.max(1);
+            let is_left = draft.side.eq_ignore_ascii_case("LEFT");
+            if is_gitea {
+                serde_json::json!({
+                    "path": draft.file_path.trim(),
+                    "body": draft.body,
+                    "new_position": if is_left { 0 } else { line_num },
+                    "old_position": if is_left { line_num } else { 0 },
+                })
+            } else {
+                serde_json::json!({
+                    "path": draft.file_path.trim(),
+                    "line": line_num,
+                    "side": if is_left { "LEFT" } else { "RIGHT" },
+                    "body": draft.body,
+                })
+            }
+        })
+        .collect();
+    let payload = serde_json::json!({
+        "event": event_str,
+        "body": effective_body,
+        "comments": comments_json,
+    });
+    call_gh_gitea(kind, "POST", &url, token, Some(&payload))?;
+    Ok(())
+}
+
+pub(crate) fn reply_to_pr_comment(
+    kind: HostingProviderKind,
+    api_base: &str,
+    token: &str,
+    repo_slug: &str,
+    pr_number: u64,
+    thread_or_comment_id: &str,
+    body_text: &str,
+) -> Result<ReviewComment> {
+    let cid: u64 = thread_or_comment_id
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|&id| id > 0)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid comment ID '{}': expected positive integer",
+                thread_or_comment_id.trim()
+            )
+        })?;
+    let base = api_base.trim_end_matches('/');
+    let slug = encode_url_path_segments(repo_slug);
+    let url = format!("{base}/repos/{slug}/pulls/{pr_number}/comments/{cid}/replies");
+    let payload = serde_json::json!({ "body": body_text });
+    let resp = match call_gh_gitea(kind, "POST", &url, token, Some(&payload)) {
+        Ok(r) => r,
+        Err(err)
+            if matches!(
+                kind,
+                HostingProviderKind::GiteaForgejo | HostingProviderKind::Codeberg
+            ) && (err.to_string().starts_with("404 Not Found")
+                || err.to_string().contains("HTTP 405")) =>
+        {
+            let fallback_url = format!("{base}/repos/{slug}/issues/{pr_number}/comments");
+            call_gh_gitea(kind, "POST", &fallback_url, token, Some(&payload))?
+        }
+        Err(err) => return Err(err),
+    };
+    let json: serde_json::Value = resp.into_json()?;
+    let mut comment = parse_review_comment(&json);
+    if comment.in_reply_to.is_none() {
+        comment.in_reply_to = Some(cid);
+        comment.thread_id = Some(cid.to_string());
+    }
+    if comment.thread_id.is_none() {
+        comment.thread_id = Some(cid.to_string());
+    }
+    Ok(comment)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_pull_request(
+    kind: HostingProviderKind,
+    api_base: &str,
+    token: &str,
+    repo_slug: &str,
+    pr_number: u64,
+    title: Option<&str>,
+    body: Option<&str>,
+    target_branch: Option<&str>,
+) -> Result<PullRequestItem> {
+    let base = api_base.trim_end_matches('/');
+    let slug = encode_url_path_segments(repo_slug);
+    let url = format!("{base}/repos/{slug}/pulls/{pr_number}");
+    let mut map = serde_json::Map::new();
+    if let Some(t) = title {
+        map.insert("title".to_string(), serde_json::json!(t.trim()));
+    }
+    if let Some(b) = body {
+        map.insert("body".to_string(), serde_json::json!(b));
+    }
+    if let Some(tb) = target_branch {
+        map.insert("base".to_string(), serde_json::json!(tb.trim()));
+    }
+    let resp = call_gh_gitea(
+        kind,
+        "PATCH",
+        &url,
+        token,
+        Some(&serde_json::Value::Object(map)),
+    )?;
+    let json: serde_json::Value = resp.into_json()?;
+    Ok(parse_pr_item(&json))
+}
+
 pub(crate) fn fetch_pr_commits(
     kind: HostingProviderKind,
     api_base: &str,
@@ -457,7 +633,7 @@ pub(crate) fn fetch_pr_commits(
     pr_number: u64,
 ) -> Result<Vec<PrCommitItem>> {
     let base = api_base.trim_end_matches('/');
-    let slug = repo_slug.trim_matches('/');
+    let slug = encode_url_path_segments(repo_slug);
     let mut next_url = Some(format!("{base}/repos/{slug}/pulls/{pr_number}/commits?per_page=50"));
     let mut items = Vec::new();
     for _page in 0..MAX_PAGES {
@@ -531,7 +707,7 @@ pub(crate) fn fetch_pr_diff(
     pr_number: u64,
 ) -> Result<Vec<PrChangedFile>> {
     let base = api_base.trim_end_matches('/');
-    let slug = repo_slug.trim_matches('/');
+    let slug = encode_url_path_segments(repo_slug);
     let mut next_url = Some(format!("{base}/repos/{slug}/pulls/{pr_number}/files?per_page=50"));
     let mut files = Vec::new();
     for _page in 0..MAX_PAGES {
@@ -581,7 +757,7 @@ pub(crate) fn fetch_ci_checks(
     pr_number: u64,
 ) -> Result<Vec<CiCheckRun>> {
     let base = api_base.trim_end_matches('/');
-    let slug = repo_slug.trim_matches('/');
+    let slug = encode_url_path_segments(repo_slug);
     let pr_url = format!("{base}/repos/{slug}/pulls/{pr_number}");
     let pr_json: serde_json::Value = call_gh_gitea(kind, "GET", &pr_url, token, None)?.into_json()?;
     let sha = pr_json
@@ -593,8 +769,9 @@ pub(crate) fn fetch_ci_checks(
     if sha.is_empty() {
         return Ok(Vec::new());
     }
+    let sha_enc = encode_url_path_segment(sha);
 
-    let check_runs_url = format!("{base}/repos/{slug}/commits/{sha}/check-runs");
+    let check_runs_url = format!("{base}/repos/{slug}/commits/{sha_enc}/check-runs");
     if let Ok(resp) = call_gh_gitea(kind, "GET", &check_runs_url, token, None)
         && let Ok(json) = resp.into_json::<serde_json::Value>()
         && let Some(runs) = json.get("check_runs").and_then(|v| v.as_array())
@@ -638,7 +815,7 @@ pub(crate) fn fetch_ci_checks(
             .collect());
     }
 
-    let status_url = format!("{base}/repos/{slug}/commits/{sha}/status");
+    let status_url = format!("{base}/repos/{slug}/commits/{sha_enc}/status");
     let status_json: serde_json::Value =
         call_gh_gitea(kind, "GET", &status_url, token, None)?.into_json()?;
     let mut out = Vec::new();
@@ -676,7 +853,7 @@ pub(crate) fn list_issues(
     repo_slug: &str,
 ) -> Result<Vec<RemoteIssueItem>> {
     let base = api_base.trim_end_matches('/');
-    let slug = repo_slug.trim_matches('/');
+    let slug = encode_url_path_segments(repo_slug);
     let mut next_url = Some(format!("{base}/repos/{slug}/issues?state=open&per_page=30"));
     let mut out = Vec::new();
     for _page in 0..MAX_PAGES {
@@ -744,7 +921,7 @@ pub(crate) fn create_issue(
     let url = format!(
         "{}/repos/{}/issues",
         api_base.trim_end_matches('/'),
-        repo_slug.trim_matches('/')
+        encode_url_path_segments(repo_slug)
     );
     let payload = serde_json::json!({ "title": title, "body": body_text });
     let item: serde_json::Value =
@@ -792,7 +969,7 @@ pub(crate) fn close_issue(
     let url = format!(
         "{}/repos/{}/issues/{issue_number}",
         api_base.trim_end_matches('/'),
-        repo_slug.trim_matches('/')
+        encode_url_path_segments(repo_slug)
     );
     let payload = serde_json::json!({ "state": "closed" });
     call_gh_gitea(kind, "PATCH", &url, token, Some(&payload))?;
@@ -808,18 +985,19 @@ pub(crate) fn create_remote_branch(
     from_sha: &str,
 ) -> Result<()> {
     let base = api_base.trim_end_matches('/');
-    let slug = repo_slug.trim_matches('/');
+    let slug = encode_url_path_segments(repo_slug);
+    let clean_branch = branch_name.trim().trim_start_matches("refs/heads/");
     if matches!(kind, HostingProviderKind::GiteaForgejo | HostingProviderKind::Codeberg) {
         let url = format!("{base}/repos/{slug}/branches");
         let payload = serde_json::json!({
-            "new_branch_name": branch_name,
+            "new_branch_name": clean_branch,
             "old_ref_name": from_sha,
         });
         call_gh_gitea(kind, "POST", &url, token, Some(&payload))?;
     } else {
         let url = format!("{base}/repos/{slug}/git/refs");
         let payload = serde_json::json!({
-            "ref": format!("refs/heads/{branch_name}"),
+            "ref": format!("refs/heads/{clean_branch}"),
             "sha": from_sha,
         });
         call_gh_gitea(kind, "POST", &url, token, Some(&payload))?;

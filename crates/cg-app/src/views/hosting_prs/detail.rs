@@ -1,170 +1,15 @@
 use cg_core::I18n;
-use cg_diff::{DiffHunk, DiffLine, DiffLineKind, FileDiffDocument};
-use cg_providers::{CiCheckStatus, MergeStrategy, PrChangedFile, PullRequestState};
+use cg_providers::{CiCheckStatus, MergeStrategy, PullRequestState};
 use eframe::egui::{self, Align, CornerRadius, FontFamily, FontId, Layout, RichText, Stroke, Vec2};
 
 use crate::app::CleverGitApp;
 use crate::state::PrDetailTab;
-use crate::theme::fonts::measure_text_width;
+use crate::theme::fonts::{measure_text_width, truncate_text_to_width};
 use crate::theme::palette::{on_accent, on_dark_badge, panel_border_color};
 use crate::theme::to_color32;
 
+pub(crate) use super::inline_review::pr_changed_file_to_diff_doc;
 use super::list::localized_ci_label;
-
-fn parse_hunk_header_offsets(header: &str) -> Option<(usize, usize, usize, usize)> {
-    let rest = header.strip_prefix("@@")?.trim_start();
-    let inner = rest.split("@@").next()?.trim();
-    let mut old_part = None;
-    let mut new_part = None;
-    for tok in inner.split_whitespace() {
-        if let Some(s) = tok.strip_prefix('-') {
-            old_part = Some(s);
-        } else if let Some(s) = tok.strip_prefix('+') {
-            new_part = Some(s);
-        }
-    }
-    let parse_range = |part: &str| -> Option<(usize, usize)> {
-        if let Some((start_s, count_s)) = part.split_once(',') {
-            Some((start_s.parse().ok()?, count_s.parse().ok()?))
-        } else {
-            Some((part.parse().ok()?, 1))
-        }
-    };
-    let (old_start, old_count) = parse_range(old_part?)?;
-    let (new_start, new_count) = parse_range(new_part?)?;
-    Some((old_start, old_count, new_start, new_count))
-}
-
-fn push_pr_diff_hunk(
-    hunks: &mut Vec<DiffHunk>,
-    header: String,
-    old_start: usize,
-    parsed_old_count: Option<usize>,
-    new_start: usize,
-    parsed_new_count: Option<usize>,
-    lines: Vec<DiffLine>,
-) {
-    if lines.is_empty() {
-        return;
-    }
-    let old_count = parsed_old_count.unwrap_or_else(|| {
-        lines
-            .iter()
-            .filter(|l| matches!(l.kind, DiffLineKind::Context | DiffLineKind::Deletion))
-            .count()
-    });
-    let new_count = parsed_new_count.unwrap_or_else(|| {
-        lines
-            .iter()
-            .filter(|l| matches!(l.kind, DiffLineKind::Context | DiffLineKind::Addition))
-            .count()
-    });
-    hunks.push(DiffHunk {
-        header,
-        old_start,
-        old_count,
-        new_start,
-        new_count,
-        hidden_before: 0,
-        hidden_old_start: 0,
-        hidden_new_start: 0,
-        lines,
-    });
-}
-
-pub(crate) fn pr_changed_file_to_diff_doc(file: &PrChangedFile) -> FileDiffDocument {
-    let mut hunks = Vec::new();
-    let mut cur_header = String::from("@@ -1,1 +1,1 @@");
-    let mut cur_lines = Vec::new();
-    let mut additions = 0usize;
-    let mut deletions = 0usize;
-    let mut cur_old_start = 1usize;
-    let mut cur_new_start = 1usize;
-    let mut cur_old_count: Option<usize> = None;
-    let mut cur_new_count: Option<usize> = None;
-    let mut old_ln = 1usize;
-    let mut new_ln = 1usize;
-
-    for raw in file.patch.lines() {
-        if raw.starts_with("@@") {
-            push_pr_diff_hunk(
-                &mut hunks,
-                std::mem::replace(&mut cur_header, raw.to_string()),
-                cur_old_start,
-                cur_old_count.take(),
-                cur_new_start,
-                cur_new_count.take(),
-                std::mem::take(&mut cur_lines),
-            );
-            if let Some((os, oc, ns, nc)) = parse_hunk_header_offsets(raw) {
-                cur_old_start = os;
-                cur_new_start = ns;
-                cur_old_count = Some(oc);
-                cur_new_count = Some(nc);
-                old_ln = os;
-                new_ln = ns;
-            } else {
-                cur_old_start = 1;
-                cur_new_start = 1;
-                old_ln = 1;
-                new_ln = 1;
-            }
-        } else if raw.starts_with("\\ ") {
-            continue;
-        } else if let Some(added) = raw.strip_prefix('+') {
-            additions += 1;
-            cur_lines.push(DiffLine {
-                kind: DiffLineKind::Addition,
-                old_lineno: None,
-                new_lineno: Some(new_ln),
-                text: added.to_string(),
-                eol_suffix: "\n".to_string(),
-                moved_group_id: None,
-            });
-            new_ln += 1;
-        } else if let Some(deleted) = raw.strip_prefix('-') {
-            deletions += 1;
-            cur_lines.push(DiffLine {
-                kind: DiffLineKind::Deletion,
-                old_lineno: Some(old_ln),
-                new_lineno: None,
-                text: deleted.to_string(),
-                eol_suffix: "\n".to_string(),
-                moved_group_id: None,
-            });
-            old_ln += 1;
-        } else {
-            let ctx_text = raw.strip_prefix(' ').unwrap_or(raw);
-            cur_lines.push(DiffLine {
-                kind: DiffLineKind::Context,
-                old_lineno: Some(old_ln),
-                new_lineno: Some(new_ln),
-                text: ctx_text.to_string(),
-                eol_suffix: "\n".to_string(),
-                moved_group_id: None,
-            });
-            old_ln += 1;
-            new_ln += 1;
-        }
-    }
-    push_pr_diff_hunk(
-        &mut hunks,
-        cur_header,
-        cur_old_start,
-        cur_old_count,
-        cur_new_start,
-        cur_new_count,
-        cur_lines,
-    );
-    FileDiffDocument {
-        file_path: file.filename.clone(),
-        eol_label: "Unix".to_string(),
-        hunks,
-        additions: additions.max(file.additions),
-        deletions: deletions.max(file.deletions),
-        ..Default::default()
-    }
-}
 
 impl CleverGitApp {
     pub(crate) fn render_pr_detail_pane(
@@ -240,32 +85,71 @@ impl CleverGitApp {
     ) {
         let pr = &self.hosting_ui.pull_requests[pr_idx];
         let pr_num = pr.number;
+        let pr_ci_status = pr.ci_status;
+        let source_branch = pr.source_branch.clone();
+        let target_branch = pr.target_branch.clone();
+        let stack_entry = self.modals.stacks.find_entry(&source_branch).cloned();
         ui.label(RichText::new(format!("#{} {}", pr.number, pr.title)).strong().size(15.0));
         ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
+        let ci_text = format!("CI: {}", localized_ci_label(pr_ci_status, tr));
+        let ci_col = match pr_ci_status {
+            CiCheckStatus::Success => to_color32(self.palette.accent_mint),
+            CiCheckStatus::Failed => to_color32(self.palette.accent_rose),
+            CiCheckStatus::Running | CiCheckStatus::Warning => {
+                to_color32(self.palette.accent_amber)
+            }
+        };
+        ui.horizontal(|ui| {
+            let ci_font = FontId::new(11.5, FontFamily::Proportional);
+            let ci_reserve = measure_text_width(ui, ci_font, &ci_text)
+                + if self.hosting_ui.pr_details_loading { 26.0 } else { 0.0 }
+                + 16.0;
+            let flow_raw = format!("{source_branch} -> {target_branch}");
+            let flow_font = FontId::new(11.5, FontFamily::Monospace);
+            let flow_max = (ui.available_width() - ci_reserve).max(80.0);
+            let flow_disp = truncate_text_to_width(ui, &flow_raw, &flow_font, flow_max);
             ui.label(
-                RichText::new(format!("{} -> {}", pr.source_branch, pr.target_branch))
+                RichText::new(flow_disp)
                     .monospace()
                     .size(11.5)
                     .color(to_color32(self.palette.accent)),
-            );
-            let ci_col = match pr.ci_status {
-                CiCheckStatus::Success => to_color32(self.palette.accent_mint),
-                CiCheckStatus::Failed => to_color32(self.palette.accent_rose),
-                CiCheckStatus::Running | CiCheckStatus::Warning => {
-                    to_color32(self.palette.accent_amber)
-                }
-            };
-            ui.label(
-                RichText::new(format!("CI: {}", localized_ci_label(pr.ci_status, tr)))
-                    .strong()
-                    .size(11.5)
-                    .color(ci_col),
-            );
+            )
+            .on_hover_text(&flow_raw);
+            ui.label(RichText::new(ci_text).strong().size(11.5).color(ci_col));
             if self.hosting_ui.pr_details_loading {
                 ui.spinner();
             }
         });
+        if let Some(entry) = stack_entry {
+            let mismatch = entry.parent != target_branch;
+            let badge_col = if mismatch {
+                to_color32(self.palette.accent_amber)
+            } else {
+                to_color32(self.palette.accent_mint)
+            };
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                let btn_font = egui::TextStyle::Button.resolve(ui.style());
+                let btn_reserve = measure_text_width(ui, btn_font, tr.stacks_menu_item)
+                    + ui.spacing().button_padding.x * 2.0
+                    + 16.0;
+                let badge_raw = format!("({} {})", tr.stacks_pr_target_label, entry.parent);
+                let badge_font = FontId::new(11.0, FontFamily::Monospace);
+                let badge_max = (ui.available_width() - btn_reserve).max(60.0);
+                let badge_disp = truncate_text_to_width(ui, &badge_raw, &badge_font, badge_max);
+                ui.label(
+                    RichText::new(badge_disp)
+                        .monospace()
+                        .size(11.0)
+                        .color(badge_col),
+                )
+                .on_hover_text(&badge_raw);
+                if ui.small_button(tr.stacks_menu_item).clicked() {
+                    self.modals.stacks.select_branch(Some(entry.branch));
+                    self.open_stacks_modal(ctx);
+                }
+            });
+        }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             for (tab, lbl) in [
@@ -296,7 +180,7 @@ impl CleverGitApp {
         match self.hosting_ui.pr_detail_tab {
             PrDetailTab::Overview => self.render_pr_overview_tab(ui, ctx, pr_idx, pr_num, tr),
             PrDetailTab::Commits => self.render_pr_commits_tab(ui, tr),
-            PrDetailTab::FilesChanged => self.render_pr_files_tab(ui, ctx, tr),
+            PrDetailTab::FilesChanged => self.render_pr_files_tab(ui, ctx, pr_num, tr),
             PrDetailTab::CiChecks => self.render_pr_ci_tab(ui, tr),
         }
     }
@@ -311,39 +195,53 @@ impl CleverGitApp {
     ) {
         let comments = self.hosting_ui.pull_requests[pr_idx].comments.clone();
         let desc = self.hosting_ui.pull_requests[pr_idx].description.clone();
-        ui.label(RichText::new(&desc).size(12.5));
-        ui.add_space(6.0);
-        ui.label(RichText::new(format!("{} ({})", tr.pr_review_comments, comments.len())).strong());
-
         let scroll_h = (ui.available_height() - 62.0).max(48.0);
         egui::ScrollArea::vertical()
-            .id_salt("hosting_pr_comments_scroll")
+            .id_salt("hosting_pr_overview_scroll")
             .max_height(scroll_h)
             .auto_shrink([false, false])
-            .show_rows(ui, 44.0, comments.len(), |ui, row_range| {
-                for idx in row_range {
-                    let c = &comments[idx];
-                    ui.vertical(|ui| {
-                        ui.set_min_height(40.0);
-                        ui.set_max_height(40.0);
-                        let loc = if c.file_path.is_empty() {
-                            format!("@{} ({})", c.author, c.created_at)
-                        } else {
-                            format!("@{} {}:{} ({})", c.author, c.file_path, c.line, c.created_at)
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(loc)
-                                    .size(11.5)
-                                    .color(to_color32(self.palette.accent)),
-                            )
-                            .truncate(),
-                        );
-                        ui.add(egui::Label::new(c.body.replace('\n', " ")).truncate())
-                            .on_hover_text(&c.body);
+            .show(ui, |ui| {
+                if !desc.trim().is_empty() {
+                    crate::widgets::markdown::render_markdown_card(ui, &desc, 12.0, &self.palette);
+                    ui.add_space(8.0);
+                }
+                ui.label(
+                    RichText::new(format!("{} ({})", tr.pr_review_comments, comments.len()))
+                        .strong(),
+                );
+                ui.add_space(4.0);
+                for (idx, c) in comments.iter().enumerate() {
+                    ui.push_id(("pr_ov_comment", idx), |ui| {
+                        egui::Frame::NONE
+                            .fill(to_color32(self.palette.bg_secondary))
+                            .stroke(Stroke::new(1.0, panel_border_color(&self.palette)))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                let loc = if c.file_path.is_empty() {
+                                    format!("@{} ({})", c.author, c.created_at)
+                                } else {
+                                    format!(
+                                        "@{} {}:{} ({})",
+                                        c.author, c.file_path, c.line, c.created_at
+                                    )
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(loc)
+                                            .size(11.5)
+                                            .color(to_color32(self.palette.accent)),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add(egui::Label::new(RichText::new(&c.body).size(12.0)).wrap());
+                            });
+                        ui.add_space(4.0);
                     });
                 }
             });
+        ui.add_space(4.0);
 
         ui.horizontal(|ui| {
             ui.add(
@@ -413,7 +311,13 @@ impl CleverGitApp {
             });
     }
 
-    fn render_pr_files_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, tr: &'static I18n) {
+    fn render_pr_files_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pr_num: u64,
+        tr: &'static I18n,
+    ) {
         let count = self.hosting_ui.pr_files.len();
         if count == 0 {
             ui.label(
@@ -485,11 +389,11 @@ impl CleverGitApp {
                 });
         }
 
-        let files_h = (ui.available_height() * 0.34).clamp(48.0, 120.0);
+        let files_h = (ui.available_height() * 0.28).clamp(48.0, 110.0);
         egui::ScrollArea::vertical()
             .id_salt("hosting_pr_files_scroll")
             .max_height(files_h)
-            .auto_shrink([false, false])
+            .auto_shrink([false, true])
             .show_rows(ui, 20.0, count, |ui, row_range| {
                 for idx in row_range {
                     let f = &self.hosting_ui.pr_files[idx];
@@ -505,27 +409,7 @@ impl CleverGitApp {
             });
         ui.separator();
 
-        let patch_lines: Vec<&str> = selected_file.patch.lines().collect();
-        let patch_h = ui.available_height().max(48.0);
-        egui::ScrollArea::both()
-            .id_salt("hosting_pr_patch_scroll")
-            .max_height(patch_h)
-            .auto_shrink([false, false])
-            .show_rows(ui, 18.0, patch_lines.len().max(1), |ui, row_range| {
-                for idx in row_range {
-                    let line = patch_lines.get(idx).copied().unwrap_or("");
-                    let col = if line.starts_with('+') {
-                        to_color32(self.palette.accent_mint)
-                    } else if line.starts_with('-') {
-                        to_color32(self.palette.accent_rose)
-                    } else if line.starts_with("@@") {
-                        to_color32(self.palette.accent)
-                    } else {
-                        to_color32(self.palette.text_primary)
-                    };
-                    ui.label(RichText::new(line).monospace().size(11.5).color(col));
-                }
-            });
+        self.render_pr_files_inline_review(ui, ctx, pr_num, &selected_file, tr);
     }
 
     fn render_pr_ci_tab(&self, ui: &mut egui::Ui, tr: &'static I18n) {

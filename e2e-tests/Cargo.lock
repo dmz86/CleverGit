@@ -285,7 +285,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "cg-core"
-version = "0.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -301,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "cg-diff"
-version = "0.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "cg-core",
@@ -312,11 +312,12 @@ dependencies = [
 
 [[package]]
 name = "cg-git"
-version = "0.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "cg-core",
  "chrono",
+ "dirs",
  "regex",
  "serde",
  "serde_json",
@@ -325,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "cg-graph"
-version = "0.1.0"
+version = "2.2.0"
 dependencies = [
  "cg-core",
  "cg-git",
@@ -334,7 +335,7 @@ dependencies = [
 
 [[package]]
 name = "cg-providers"
-version = "0.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "cg-core",

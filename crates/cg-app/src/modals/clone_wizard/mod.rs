@@ -1,3 +1,4 @@
+pub mod destination_card;
 pub mod from_url;
 pub mod providers_browser;
 
@@ -10,7 +11,7 @@ use crate::theme::palette::{
 use cg_core::{HostingAccount, LanguagePreference};
 use cg_git::{CloneAuth, CloneOptions};
 use cg_providers::HostingIntegration;
-use egui::{self, Align, CornerRadius, FontId, Layout, RichText, Stroke, Vec2};
+use egui::{self, Align, CornerRadius, Layout, RichText, Stroke, Vec2};
 use std::path::PathBuf;
 
 type CloneJobTuple = (String, PathBuf, CloneAuth, CloneOptions);
@@ -39,17 +40,38 @@ impl CleverGitApp {
             return;
         }
 
+        let open_seq_id = egui::Id::new(("cg_vp_open_seq", "cg_clone_wizard_os_window"));
+        let frame_seq = ctx
+            .data(|d| d.get_temp::<u64>(egui::Id::new("cg_modals_frame_seq")))
+            .unwrap_or(0);
         let tr = self.config.i18n();
         let title = format!("{} - CleverGit", tr.clone_window_title);
         let viewport_id = egui::ViewportId::from_hash_of("clevergit_clone_wizard_os_window");
         let builder = egui::ViewportBuilder::default()
             .with_title(title)
+            .with_app_id("clevergit")
             .with_inner_size([860.0, 560.0])
             .with_min_inner_size([680.0, 480.0]);
 
         ctx.show_viewport_immediate(viewport_id, builder, |ctx, _class| {
-            if ctx.input(|i| i.viewport().close_requested()) {
+            let close_req = ctx.input(|i| i.viewport().close_requested());
+            let esc_close = !ctx.memory(|m| m.any_popup_open())
+                && !self.jobs.is_clone_busy()
+                && ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            if close_req || esc_close {
                 self.clone_wizard.show_clone_wizard = false;
+                ctx.data_mut(|d| d.remove::<u64>(open_seq_id));
+                return;
+            }
+            let prev_seq = ctx.data(|d| d.get_temp::<u64>(open_seq_id));
+            let was_open = if frame_seq > 0 {
+                prev_seq == Some(frame_seq.wrapping_sub(1))
+            } else {
+                prev_seq.is_some()
+            };
+            ctx.data_mut(|d| d.insert_temp(open_seq_id, frame_seq));
+            if !was_open {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
 
             let win_bg = to_color32(self.palette.bg_primary);
@@ -268,6 +290,10 @@ impl CleverGitApp {
                                     .clicked()
                                 {
                                     self.config.language = lang_pref;
+                                    self.parity.refresh_spell_checker(
+                                        &self.config.spell_check,
+                                        self.config.language.resolve(),
+                                    );
                                     self.mark_config_dirty(ctx);
                                     ui.close_menu();
                                 }
@@ -493,7 +519,19 @@ impl CleverGitApp {
         let kind = HostingIntegration::detect_from_remote_url(final_url).0;
         let host_url = Self::extract_origin_host_url(final_url)
             .unwrap_or_else(|| kind.default_host_url().to_string());
-        let new_acct = HostingAccount {
+        let existing_pos = self.config.hosting_accounts.iter().position(|a| {
+            a.host_url.eq_ignore_ascii_case(&host_url)
+                && (a.username.trim().is_empty()
+                    || a.username.eq_ignore_ascii_case(
+                        self.clone_wizard.clone_basic_username.trim(),
+                    ))
+        });
+        let existing_id = existing_pos
+            .and_then(|p| self.config.hosting_accounts.get(p))
+            .map(|a| a.account_id.clone())
+            .unwrap_or_default();
+        let mut new_acct = HostingAccount {
+            account_id: existing_id,
             kind,
             provider_name: kind.label().to_string(),
             host_url: host_url.clone(),
@@ -504,12 +542,8 @@ impl CleverGitApp {
             use_for_git_https: true,
             ..Default::default()
         };
-        if let Some(pos) = self
-            .config
-            .hosting_accounts
-            .iter()
-            .position(|a| a.host_url == host_url)
-        {
+        new_acct.ensure_account_id();
+        if let Some(pos) = existing_pos {
             self.config.hosting_accounts[pos] = new_acct;
         } else {
             self.config.hosting_accounts.push(new_acct);
@@ -570,7 +604,7 @@ impl CleverGitApp {
         jobs
     }
 
-    fn current_clone_options(&self) -> CloneOptions {
+    pub(crate) fn current_clone_options(&self) -> CloneOptions {
         CloneOptions {
             recurse_submodules: self.clone_wizard.clone_recurse_submodules,
             branch: if self.clone_wizard.clone_branch.trim().is_empty() {
@@ -583,114 +617,8 @@ impl CleverGitApp {
             } else {
                 None
             },
+            partial_clone_blobless: self.clone_wizard.clone_partial_blobless,
+            sparse_cone: self.clone_wizard.clone_sparse_cone,
         }
-    }
-
-    fn render_clone_destination_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let tr = self.config.i18n();
-        let card_bg = to_color32(self.palette.bg_secondary);
-        let border_col = panel_border_color(&self.palette);
-        let accent_col = to_color32(self.palette.accent);
-
-        egui::Frame::NONE
-            .fill(card_bg)
-            .stroke(Stroke::new(1.0, border_col))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(egui::Margin::symmetric(14, 10))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(tr.clone_dest_section_title)
-                            .strong()
-                            .size(12.5),
-                    );
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(tr.clone_parent_dir_label)
-                                .strong()
-                                .size(12.0),
-                        );
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.clone_wizard.clone_parent_dir)
-                                .desired_width(320.0)
-                                .font(FontId::monospace(12.0))
-                                .margin(egui::Margin::symmetric(8, 5)),
-                        );
-                        if ui
-                            .add(
-                                egui::Button::new(tr.clone_btn_browse)
-                                    .corner_radius(CornerRadius::same(6)),
-                            )
-                            .clicked()
-                        {
-                            self.spawn_pick_clone_dest_folder(ctx);
-                        }
-                        let multi_count =
-                            if self.clone_wizard.clone_wizard_tab == CloneWizardTab::BrowseProviders
-                            {
-                                self.clone_wizard.clone_provider_selected_repos.len()
-                            } else {
-                                1
-                            };
-                        if multi_count <= 1 {
-                            ui.separator();
-                            ui.label(
-                                RichText::new(tr.clone_folder_name_label)
-                                    .strong()
-                                    .size(12.0),
-                            );
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(
-                                        &mut self.clone_wizard.clone_folder_name,
-                                    )
-                                    .hint_text(tr.clone_folder_name_label)
-                                    .desired_width(150.0)
-                                    .font(FontId::monospace(12.0))
-                                    .margin(egui::Margin::symmetric(8, 5)),
-                                )
-                                .changed()
-                            {
-                                self.clone_wizard.clone_folder_custom_edited =
-                                    !self.clone_wizard.clone_folder_name.trim().is_empty();
-                            }
-                        } else {
-                            ui.label(
-                                RichText::new(format!("({multi_count} {})", tr.clone_auto_subfolders))
-                                    .size(11.5)
-                                    .color(accent_col),
-                            );
-                        }
-                    });
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(
-                            &mut self.clone_wizard.clone_recurse_submodules,
-                            tr.clone_chk_submodules,
-                        );
-                        ui.separator();
-                        ui.label(RichText::new(tr.clone_branch_label).size(12.0));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.clone_wizard.clone_branch)
-                                .hint_text(tr.clone_branch_label)
-                                .desired_width(105.0)
-                                .margin(egui::Margin::symmetric(6, 4)),
-                        );
-                        ui.separator();
-                        ui.checkbox(
-                            &mut self.clone_wizard.clone_shallow,
-                            tr.clone_chk_shallow,
-                        );
-                        if self.clone_wizard.clone_shallow {
-                            ui.add(
-                                egui::DragValue::new(&mut self.clone_wizard.clone_shallow_depth)
-                                    .range(1..=1000),
-                            );
-                        }
-                    });
-                });
-            });
     }
 }

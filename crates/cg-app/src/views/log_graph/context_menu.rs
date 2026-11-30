@@ -27,7 +27,22 @@ impl CleverGitApp {
 
         for badge in &commit.refs {
             if matches!(badge.kind, RefBadgeKind::LocalBranch | RefBadgeKind::RemoteBranch) {
-                let target_br = badge.name.strip_prefix("origin/").unwrap_or(&badge.name).to_string();
+                let target_br = if badge.kind == RefBadgeKind::RemoteBranch {
+                    self.snapshot
+                        .remotes
+                        .iter()
+                        .find_map(|rem| {
+                            badge
+                                .name
+                                .strip_prefix(&rem.name)
+                                .and_then(|rest| rest.strip_prefix('/'))
+                        })
+                        .or_else(|| badge.name.split_once('/').map(|(_, rest)| rest))
+                        .unwrap_or(&badge.name)
+                        .to_string()
+                } else {
+                    badge.name.clone()
+                };
                 if ui
                     .button(format!("{} '{target_br}'", tr.log_ctx_checkout_branch))
                     .on_hover_text(tr.sb_checkout)
@@ -211,7 +226,8 @@ impl CleverGitApp {
         idx: usize,
     ) {
         let tr = self.config.i18n();
-        let reword_lbl = if commit.is_head || idx == 0 {
+        let is_filtered = self.parity.log_filtered_commits.is_some();
+        let reword_lbl = if commit.is_head || (!is_filtered && idx == 0) {
             tr.log_ctx_reword_head
         } else {
             tr.log_ctx_reword_commit
@@ -219,7 +235,8 @@ impl CleverGitApp {
         if ui.button(reword_lbl).clicked() {
             ui.close_menu();
             self.parity.reword_target_oid = commit.oid.clone();
-            self.parity.reword_draft = commit.subject.clone();
+            self.parity.reword_draft =
+                crate::views::workspace::commit_ergonomics::format_full_commit_message(commit);
             self.parity.reword_target_is_signed = commit.is_signed;
             self.parity.reword_modal_open = true;
         }
@@ -249,7 +266,7 @@ impl CleverGitApp {
                 );
             }
         }
-        if idx >= 1 {
+        if !is_filtered && idx >= 1 {
             let count = idx + 1;
             if ui
                 .button(format!("{} ({count})", tr.log_ctx_squash_down))
@@ -274,9 +291,27 @@ impl CleverGitApp {
         }
 
         ui.separator();
-        if ui.button(format!("{} ({})", tr.log_ctx_copy_short_sha, commit.short_oid)).clicked() {
+        self.render_commit_menu_copy_and_patch(ui, ctx, commit);
+    }
+
+    fn render_commit_menu_copy_and_patch(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        commit: &CommitNode,
+    ) {
+        let tr = self.config.i18n();
+        if ui.button(tr.patch_export_commit).clicked() {
+            ui.close_menu();
+            self.open_patch_dialog_export_commit(ctx, &commit.oid);
+        }
+        if ui
+            .button(format!("{} ({})", tr.log_ctx_copy_short_sha, commit.short_oid))
+            .clicked()
+        {
             ui.ctx().copy_text(commit.short_oid.clone());
-            self.modals.status_toast = format!("{}: {}", tr.log_ctx_copy_short_sha, commit.short_oid);
+            self.modals.status_toast =
+                format!("{}: {}", tr.log_ctx_copy_short_sha, commit.short_oid);
             ui.close_menu();
         }
         if ui.button(tr.log_ctx_copy_full_sha).clicked() {
@@ -290,11 +325,7 @@ impl CleverGitApp {
             ui.close_menu();
         }
         if ui.button(tr.log_ctx_copy_smartlink).clicked() {
-            let remote_url = self
-                .snapshot
-                .remotes
-                .first()
-                .map(|r| r.fetch_url.as_str());
+            let remote_url = self.snapshot.remotes.first().map(|r| r.fetch_url.as_str());
             let link = cg_core::build_smart_link(remote_url, &commit.oid, None, None);
             ui.ctx().copy_text(link.clone());
             self.modals.status_toast = format!("{}: {link}", tr.log_ctx_copy_smartlink);
@@ -336,5 +367,70 @@ impl CleverGitApp {
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cg_core::WorkspaceConfig;
+
+    #[test]
+    fn context_menu_guards_head_label_and_squash_when_filtered() {
+        let non_head = CommitNode {
+            oid: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+            short_oid: "bbbbbbb".to_string(),
+            parents: Vec::new(),
+            author_name: "Dev".to_string(),
+            author_email: "dev@example.com".to_string(),
+            timestamp: 1_700_000_000,
+            date_relative: "1h".to_string(),
+            subject: "Second commit".to_string(),
+            body: String::new(),
+            refs: Vec::new(),
+            is_head: false,
+            is_unpushed: false,
+            is_signed: false,
+        };
+        let render_menu = |app: &mut CleverGitApp, idx: usize| -> Vec<String> {
+            let ctx = egui::Context::default();
+            let out = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_commit_context_menu(ui, &non_head, idx);
+                });
+            });
+            let mut texts = Vec::new();
+            crate::tests::collect_egui_text_shapes(&out.shapes, &mut texts);
+            texts
+        };
+
+        let mut app_filtered = CleverGitApp::new_for_test(WorkspaceConfig::default());
+        let tr = app_filtered.config.i18n();
+        app_filtered.parity.log_filtered_commits = Some(vec![non_head.clone()]);
+        let filtered_texts = render_menu(&mut app_filtered, 0);
+        assert!(
+            !filtered_texts.iter().any(|t| t == tr.log_ctx_reword_head),
+            "Reword (HEAD) must be absent when filtered for non-HEAD commit: {filtered_texts:?}"
+        );
+        assert!(
+            filtered_texts.iter().any(|t| t == tr.log_ctx_reword_commit),
+            "expected generic reword label when filtered: {filtered_texts:?}"
+        );
+        let filtered_idx1_texts = render_menu(&mut app_filtered, 1);
+        assert!(
+            !filtered_idx1_texts
+                .iter()
+                .any(|t| t.contains(tr.log_ctx_squash_down)),
+            "Squash down must be absent when filtered: {filtered_idx1_texts:?}"
+        );
+
+        let mut app_unfiltered = CleverGitApp::new_for_test(WorkspaceConfig::default());
+        let unfiltered_texts = render_menu(&mut app_unfiltered, 1);
+        assert!(
+            unfiltered_texts
+                .iter()
+                .any(|t| t == &format!("{} (2)", tr.log_ctx_squash_down)),
+            "expected Squash down (2) when unfiltered at idx=1: {unfiltered_texts:?}"
+        );
     }
 }

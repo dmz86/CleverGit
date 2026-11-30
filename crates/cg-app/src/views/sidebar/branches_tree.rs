@@ -667,5 +667,6 @@ impl CleverGitApp {
                 });
             }
         }
+        self.render_branch_stack_context_items(ui, ctx, br, tr);
     }
 }

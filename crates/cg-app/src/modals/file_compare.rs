@@ -16,7 +16,7 @@ use crate::syntax::SyntaxLanguage;
 use crate::theme::palette::{diff_hidden_ctx_bg, dock_header_bg, panel_border_color};
 use crate::theme::to_color32;
 use crate::views::workspace::changes_unified::render_diff_h_scrollbar;
-use crate::widgets::binary_preview::render_binary_pair_preview_scoped;
+use crate::widgets::binary_preview::{BinaryPreviewScope, render_binary_pair_preview_scoped};
 use crate::widgets::paint_clipped_text;
 use crate::widgets::virtual_diff::{SbsLineRenderOptions, paint_sbs_line_pair_with_options};
 
@@ -146,6 +146,9 @@ impl CleverGitApp {
         fc.generation = fc.generation.wrapping_add(1);
         let compact = fc.compact;
         let ignore_ws = fc.ignore_ws;
+        self.caches
+            .binary_textures
+            .evict_scope(BinaryPreviewScope::FileCompare);
 
         self.spawn_file_compare_load(ctx, repo, source, compact, ignore_ws);
     }
@@ -212,7 +215,7 @@ impl CleverGitApp {
         });
     }
 
-    pub(crate) fn poll_file_compare_modal(&mut self) {
+    pub(crate) fn poll_file_compare_modal(&mut self, ctx: &egui::Context) {
         let recv = self
             .modals
             .file_compare
@@ -220,7 +223,10 @@ impl CleverGitApp {
             .as_ref()
             .and_then(|rx| match rx.try_recv() {
                 Ok(v) => Some(Ok(v)),
-                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(30));
+                    None
+                }
                 Err(mpsc::TryRecvError::Disconnected) => Some(Err(())),
             });
         let Some(outcome) = recv else {
@@ -238,6 +244,9 @@ impl CleverGitApp {
                     fc.meta = Some(meta);
                     fc.error = None;
                     fc.generation = fc.generation.wrapping_add(1);
+                    self.caches
+                        .binary_textures
+                        .evict_scope(BinaryPreviewScope::FileCompare);
                 }
                 Err(err) => {
                     fc.error = Some(err);
@@ -247,9 +256,14 @@ impl CleverGitApp {
     }
 
     pub(crate) fn render_file_compare_modal(&mut self, ctx: &egui::Context) {
+        let open_seq_id = egui::Id::new(("cg_vp_open_seq", "cg_file_compare_os_window"));
         if !self.modals.file_compare.open {
+            ctx.data_mut(|d| d.remove::<u64>(open_seq_id));
             return;
         }
+        let frame_seq = ctx
+            .data(|d| d.get_temp::<u64>(egui::Id::new("cg_modals_frame_seq")))
+            .unwrap_or(0);
         let tr = self.config.i18n();
         let title = format!(
             "{} — {} ({} -> {}) - CleverGit",
@@ -261,13 +275,28 @@ impl CleverGitApp {
         let viewport_id = egui::ViewportId::from_hash_of("clevergit_file_compare_os_window");
         let builder = egui::ViewportBuilder::default()
             .with_title(title.clone())
+            .with_app_id("clevergit")
             .with_inner_size([1120.0, 680.0])
             .with_min_inner_size([680.0, 400.0]);
 
         ctx.show_viewport_immediate(viewport_id, builder, |vp_ctx, class| {
-            if vp_ctx.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape)) {
+            let close_req = vp_ctx.input(|i| i.viewport().close_requested());
+            let esc_close = !vp_ctx.memory(|m| m.any_popup_open())
+                && vp_ctx.input(|i| i.key_pressed(Key::Escape));
+            if close_req || esc_close {
                 self.modals.file_compare.open = false;
+                vp_ctx.data_mut(|d| d.remove::<u64>(open_seq_id));
                 return;
+            }
+            let prev_seq = vp_ctx.data(|d| d.get_temp::<u64>(open_seq_id));
+            let was_open = if frame_seq > 0 {
+                prev_seq == Some(frame_seq.wrapping_sub(1))
+            } else {
+                prev_seq.is_some()
+            };
+            vp_ctx.data_mut(|d| d.insert_temp(open_seq_id, frame_seq));
+            if !was_open {
+                vp_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
             if class == egui::ViewportClass::Embedded {
                 let mut is_open = self.modals.file_compare.open;
@@ -432,11 +461,10 @@ impl CleverGitApp {
 
     fn render_file_compare_body(&mut self, ui: &mut egui::Ui, tr: &'static I18n) {
         if self.modals.file_compare.loading {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(30));
             ui.centered_and_justified(|ui| {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(tr.job_loading_diff);
-                });
+                ui.label(tr.job_loading_diff);
             });
             return;
         }
@@ -444,31 +472,38 @@ impl CleverGitApp {
             ui.label(RichText::new(err).color(to_color32(self.palette.accent_rose)));
             return;
         }
-        if let Some(meta) = self
-            .modals
-            .file_compare
-            .meta
-            .as_ref()
-            .filter(|m| m.any_binary())
-            .cloned()
-        {
-            if let Some(preview) = meta.binary_preview {
-                render_binary_pair_preview_scoped(
-                    ui,
-                    &preview,
-                    &mut self.caches.binary_textures,
-                    self.modals.file_compare.generation,
-                    true,
-                    &self.palette,
-                    tr,
-                );
-            } else {
-                ui.label(format!(
-                    "{} ({} B -> {} B)",
-                    tr.diff_binary_title, meta.old_byte_len, meta.new_byte_len
-                ));
+        if let Some(meta) = self.modals.file_compare.meta.clone() {
+            if meta.any_binary() {
+                if let Some(preview) = meta.binary_preview {
+                    render_binary_pair_preview_scoped(
+                        ui,
+                        &preview,
+                        &mut self.caches.binary_textures,
+                        self.modals.file_compare.generation,
+                        BinaryPreviewScope::FileCompare,
+                        &self.palette,
+                        tr,
+                    );
+                } else {
+                    ui.label(format!(
+                        "{} ({} B -> {} B)",
+                        tr.diff_binary_title, meta.old_byte_len, meta.new_byte_len
+                    ));
+                }
+                return;
             }
-            return;
+            if crate::widgets::binary_preview::render_svg_preview_or_fallthrough(
+                ui,
+                &meta,
+                &mut self.caches.binary_textures,
+                self.modals.file_compare.generation,
+                BinaryPreviewScope::FileCompare,
+                "compare_svg_text_toggle",
+                &self.palette,
+                tr,
+            ) {
+                return;
+            }
         }
 
         let Some(doc_hunks_empty) = self

@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -173,15 +173,15 @@ impl GitEngine {
 
         let lower = prog.to_ascii_lowercase();
         let mut cmd = Command::new(prog);
-        cmd.current_dir(worktree_path);
+        cmd.current_dir(worktree_path).stdin(Stdio::null());
         if lower.ends_with("claude") || lower.ends_with("claude.exe") {
-            cmd.args(["-p", prompt]);
+            cmd.args(["-p", "--", prompt]);
         } else if lower.ends_with("codex") || lower.ends_with("codex.exe") {
-            cmd.args(["exec", prompt]);
+            cmd.args(["exec", "--", prompt]);
         } else if lower.ends_with("agy") || lower.ends_with("agy.exe") {
             cmd.args(["-p", prompt]);
         } else {
-            cmd.arg(prompt);
+            cmd.args(["--", prompt]);
         }
 
         let output = cmd
@@ -219,5 +219,40 @@ impl GitEngine {
             let _ = self.delete_branch(repo, branch.trim(), true);
         }
         Ok(format!("Cleaned up agent worktree for branch '{branch}'"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn test_run_coding_agent_in_worktree_closes_stdin_and_passes_double_dash() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let wt = dir.path().join("wt");
+        std::fs::create_dir_all(&wt).expect("mkdir wt");
+
+        for bin_name in ["claude", "codex", "custom-agent"] {
+            let script_path = dir.path().join(bin_name);
+            // `cat` consumes stdin immediately (proving Stdio::null() does not hang), then prints argv
+            let script = "#!/bin/sh\ncat >/dev/null\nprintf '%s|' \"$@\"\n";
+            std::fs::write(&script_path, script).expect("write mock agent");
+            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+
+            let out = GitEngine::run_coding_agent_in_worktree(
+                &wt,
+                script_path.to_str().unwrap(),
+                "--dangerous-flag-looking-prompt",
+            )
+            .expect("run mock coding agent");
+            assert!(
+                out.contains("--|--dangerous-flag-looking-prompt|"),
+                "expected `--` separator before prompt for {bin_name}, got: {out}"
+            );
+        }
     }
 }

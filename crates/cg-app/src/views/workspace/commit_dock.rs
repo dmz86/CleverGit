@@ -7,11 +7,14 @@ use crate::state::{PreferencePage, WorkspaceTile, can_execute_commit};
 use crate::theme::fonts::measure_text_width;
 use crate::theme::palette::{dock_header_bg, on_accent, on_dark_badge, panel_border_color};
 use crate::theme::to_color32;
+use crate::views::workspace::commit_ergonomics::{
+    apply_commit_template_if_empty, apply_conventional_prefix, format_full_commit_message,
+    is_message_empty_or_untouched_template,
+};
 use crate::widgets::splitter::{
     measure_button_width, render_tile_header_grip, tile_header_chrome_w,
 };
 use crate::widgets::{apply_accessible_button, paint_focus_ring};
-use crate::worker::{LocalGitOp, MutationPostHint};
 
 struct CommitHeaderPlan<'a> {
     ai_label: &'a str,
@@ -81,6 +84,18 @@ fn compute_commit_header_plan<'a>(
 impl CleverGitApp {
     /// Render the Obsidian Studio `Commit` dock tile (responsive down to ~245px width).
     pub(crate) fn render_smartgit_commit_dock(&mut self, ui: &mut egui::Ui, height: f32) {
+        self.maybe_request_commit_ergonomics(ui.ctx());
+        if let Some(ref tpl) = self.selection.commit_template_text {
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(egui::Id::new("cg_untouched_commit_tpl"), tpl.clone());
+            });
+        }
+        let msg_snapshot = self.selection.commit_message.clone();
+        self.parity.ensure_spell_checked(
+            &msg_snapshot,
+            &self.config.spell_check,
+            self.config.language.resolve(),
+        );
         let tr = self.config.i18n();
         let border_col = panel_border_color(&self.palette);
         let header_bg = dock_header_bg(&self.palette);
@@ -106,7 +121,9 @@ impl CleverGitApp {
                     } else {
                         0.0
                     };
-                    let editor_h = (height - header_h - err_h - chips_h - footer_h - 14.0).max(24.0);
+                    let min_editor_h = if height < 210.0 { 18.0 } else { 24.0 };
+                    let editor_h =
+                        (height - header_h - err_h - chips_h - footer_h - 14.0).max(min_editor_h);
                     self.render_commit_dock_editor(ui, editor_h, tr);
                     self.render_commit_dock_footer(ui, w, header_bg, tr);
                 });
@@ -262,7 +279,7 @@ impl CleverGitApp {
             ui.label(RichText::new(tr.commit_recent_msgs).strong().size(11.5));
             for c in self.snapshot.commits.iter().take(6) {
                 if ui.button(&c.subject).clicked() {
-                    self.selection.commit_message = c.subject.clone();
+                    self.selection.commit_message = format_full_commit_message(c);
                     ui.close_menu();
                 }
             }
@@ -326,13 +343,39 @@ impl CleverGitApp {
     }
 
     fn render_commit_conventional_chips(&mut self, ui: &mut egui::Ui) {
+        let subj_len = self
+            .selection
+            .commit_message
+            .lines()
+            .next()
+            .map_or(0, |l| l.chars().count());
+        let (pill_txt, pill_col) = if subj_len > 72 {
+            (
+                format!(">72 ({subj_len})"),
+                to_color32(self.palette.accent_amber),
+            )
+        } else if subj_len > 50 {
+            (
+                format!("{subj_len}/72"),
+                to_color32(self.palette.wt_index_modified),
+            )
+        } else {
+            (
+                format!("{subj_len}/50"),
+                to_color32(self.palette.text_muted),
+            )
+        };
         egui::Frame::NONE
             .inner_margin(egui::Margin::symmetric(6, 2))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     for prefix in ["feat:", "fix:", "refactor:"] {
-                        let active = self.selection.commit_message.starts_with(prefix);
+                        let active = self
+                            .selection
+                            .commit_message
+                            .trim_start_matches([' ', '\t'])
+                            .starts_with(prefix);
                         let resp = ui.selectable_label(
                             active,
                             RichText::new(prefix)
@@ -340,29 +383,58 @@ impl CleverGitApp {
                                 .size(10.5)
                                 .color(to_color32(self.palette.text_muted)),
                         );
-                        apply_accessible_button(
-                            &resp,
-                            prefix,
-                            Some(active),
-                            true,
-                        );
+                        apply_accessible_button(&resp, prefix, Some(active), true);
                         if resp.has_focus() {
                             paint_focus_ring(ui, resp.rect, CornerRadius::same(4), &self.palette);
                         }
-                        if resp.clicked() {
-                            if self.selection.commit_message.trim().is_empty() {
-                                self.selection.commit_message = format!("{prefix} ");
-                            } else if !active {
-                                self.selection.commit_message =
-                                    format!("{prefix} {}", self.selection.commit_message.trim_start());
-                            }
+                        if resp.clicked() && !active {
+                            self.selection.commit_message =
+                                apply_conventional_prefix(&self.selection.commit_message, prefix);
                         }
+                    }
+                    if ui.available_width() >= 54.0 {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            egui::Frame::NONE
+                                .fill(pill_col.gamma_multiply(0.14))
+                                .corner_radius(CornerRadius::same(3))
+                                .inner_margin(egui::Margin::symmetric(5, 1))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(pill_txt)
+                                            .monospace()
+                                            .size(10.0)
+                                            .color(pill_col),
+                                    );
+                                });
+                        });
                     }
                 });
             });
     }
 
     fn render_commit_dock_editor(&mut self, ui: &mut egui::Ui, editor_h: f32, tr: &'static I18n) {
+        let font = FontId::new(12.0, FontFamily::Monospace);
+        let text_col = to_color32(self.palette.text_primary);
+        let err_col = to_color32(self.palette.accent_rose);
+        let spell_active = self.config.spell_check.enabled && self.parity.spell_checker.is_active();
+        let misspelled = if spell_active && !self.parity.misspelled_words.is_empty() {
+            self.parity.misspelled_words.clone()
+        } else {
+            Vec::new()
+        };
+        let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
+            let job = build_commit_spell_layout_job(
+                text,
+                font.clone(),
+                text_col,
+                err_col,
+                &misspelled,
+                wrap_width,
+            );
+            ui.fonts(|f| f.layout_job(job))
+        };
+
+        let mut submit_ctrl_enter = false;
         egui::Frame::NONE
             .inner_margin(egui::Margin::symmetric(6, 3))
             .show(ui, |ui| {
@@ -371,13 +443,33 @@ impl CleverGitApp {
                     .max_height(editor_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        let editor_id = ui.make_persistent_id("wt_commit_msg_editor");
+                        if ui.memory(|m| m.has_focus(editor_id))
+                            && ui.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+                                    || i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)
+                            })
+                        {
+                            submit_ctrl_enter = true;
+                        }
                         let te_resp = ui.add_sized(
-                            Vec2::new(ui.available_width(), (editor_h - 4.0).max(24.0)),
+                            Vec2::new(ui.available_width(), (editor_h - 4.0).max(16.0)),
                             egui::TextEdit::multiline(&mut self.selection.commit_message)
+                                .id(editor_id)
                                 .font(FontId::new(12.0, FontFamily::Monospace))
+                                .layouter(&mut layouter)
                                 .frame(false)
                                 .hint_text(tr.hint_commit_message),
                         );
+                        if !submit_ctrl_enter
+                            && te_resp.has_focus()
+                            && ui.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+                                    || i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)
+                            })
+                        {
+                            submit_ctrl_enter = true;
+                        }
                         te_resp.widget_info(|| {
                             let mut info = egui::WidgetInfo::new(egui::WidgetType::TextEdit);
                             info.label = Some(tr.dock_commit.to_string());
@@ -386,6 +478,22 @@ impl CleverGitApp {
                         });
                     });
             });
+
+        if submit_ctrl_enter
+            && can_execute_commit(
+                self.config.active_repo_path.is_some(),
+                self.snapshot.staged_count(),
+                self.selection.commit_amend,
+                self.selection.commit_allow_empty,
+                &self.selection.commit_message,
+            )
+            && let Some(repo) = self.config.active_repo_path.clone()
+        {
+            let msg = self.selection.commit_message.trim().to_string();
+            let ctx = ui.ctx().clone();
+            ctx.data_mut(|d| d.remove_temp::<String>(egui::Id::new("cg_amend_autoloaded_msg")));
+            self.dispatch_commit_with_ergonomics(&ctx, repo, msg);
+        }
     }
 
     fn render_commit_dock_footer_height_hint(&self, dock_w: f32) -> f32 {
@@ -398,12 +506,44 @@ impl CleverGitApp {
         } else {
             32.0
         };
-        let spell_h = if self.config.spell_check.enabled && !self.parity.misspelled_words.is_empty() {
+        let extras_h = if dock_w - 16.0 < 310.0 || dock_w >= 450.0 {
+            24.0
+        } else {
+            44.0
+        };
+        let spell_h = if self.config.spell_check.enabled
+            && self.parity.spell_checker.is_active()
+            && !self.parity.misspelled_words.is_empty()
+        {
             22.0
         } else {
             0.0
         };
-        base + 24.0 + spell_h
+        base + extras_h + spell_h
+    }
+
+    fn handle_amend_toggle_message(&mut self, ctx: &egui::Context) {
+        let amend_id = egui::Id::new("cg_amend_autoloaded_msg");
+        if self.selection.commit_amend {
+            if is_message_empty_or_untouched_template(
+                ctx,
+                &self.selection.commit_message,
+                self.selection.commit_template_text.as_deref(),
+            ) && let Some(head) = self.snapshot.commits.first()
+            {
+                let full_msg = format_full_commit_message(head);
+                ctx.data_mut(|d| d.insert_temp(amend_id, full_msg.clone()));
+                self.selection.commit_message = full_msg;
+            }
+        } else {
+            let autoloaded: Option<String> = ctx.data_mut(|d| d.remove_temp::<String>(amend_id));
+            if autoloaded.is_some_and(|auto_msg| self.selection.commit_message == auto_msg) {
+                self.selection.commit_message.clear();
+                if let Some(ref tpl) = self.selection.commit_template_text {
+                    apply_commit_template_if_empty(&mut self.selection.commit_message, false, tpl);
+                }
+            }
+        }
     }
 
     fn render_commit_dock_footer(
@@ -446,11 +586,8 @@ impl CleverGitApp {
                         .checkbox(&mut self.selection.commit_amend, tr.chk_amend)
                         .on_hover_text(tr.chk_amend)
                         .changed()
-                        && self.selection.commit_amend
-                        && self.selection.commit_message.trim().is_empty()
-                        && let Some(head) = self.snapshot.commits.first()
                     {
-                        self.selection.commit_message = head.subject.clone();
+                        self.handle_amend_toggle_message(&ctx);
                     }
 
                     if dock_w >= 460.0 && (nothing_staged || empty_message) {
@@ -510,27 +647,75 @@ impl CleverGitApp {
                         {
                             let msg = self.selection.commit_message.trim().to_string();
                             let ctx = ui.ctx().clone();
-                            let amend = self.selection.commit_amend;
-                            let signoff = self.selection.commit_signoff;
-                            let allow_empty = self.selection.commit_allow_empty;
-                            let gpg_sign = self.config.sign_commits;
-                            self.dispatch_local_git_action(
-                                &ctx,
-                                LocalGitOp::Commit {
-                                    repo,
-                                    message: msg,
-                                    amend,
-                                    signoff,
-                                    allow_empty,
-                                    gpg_sign,
-                                },
-                                tr.btn_commit,
-                                tr.btn_commit.to_string(),
-                                MutationPostHint::ClearCommitMessage,
-                            );
+                            ctx.data_mut(|d| {
+                                d.remove_temp::<String>(egui::Id::new("cg_amend_autoloaded_msg"));
+                            });
+                            self.dispatch_commit_with_ergonomics(&ctx, repo, msg);
                         }
                     });
                 });
             });
+    }
+}
+
+fn build_commit_spell_layout_job(
+    text: &str,
+    font: FontId,
+    text_col: egui::Color32,
+    err_col: egui::Color32,
+    misspelled: &[cg_core::MisspelledWord],
+    wrap_width: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = wrap_width;
+    let normal_fmt = egui::TextFormat {
+        font_id: font.clone(),
+        color: text_col,
+        ..Default::default()
+    };
+    let err_fmt = egui::TextFormat {
+        font_id: font,
+        color: text_col,
+        background: err_col.gamma_multiply(0.14),
+        underline: Stroke::new(1.5, err_col),
+        ..Default::default()
+    };
+
+    let mut cursor = 0usize;
+    for miss in misspelled {
+        if miss.start < cursor
+            || miss.end > text.len()
+            || !text.is_char_boundary(miss.start)
+            || !text.is_char_boundary(miss.end)
+        {
+            continue;
+        }
+        if miss.start > cursor {
+            job.append(&text[cursor..miss.start], 0.0, normal_fmt.clone());
+        }
+        if miss.end > miss.start {
+            job.append(&text[miss.start..miss.end], 0.0, err_fmt.clone());
+        }
+        cursor = miss.end;
+    }
+    if cursor < text.len() {
+        job.append(&text[cursor..], 0.0, normal_fmt);
+    }
+    job
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn footer_height_hint_aligns_with_inner_310_threshold() {
+        let app = CleverGitApp::new_for_test(cg_core::WorkspaceConfig::default());
+        let h_315 = app.render_commit_dock_footer_height_hint(315.0);
+        let h_330 = app.render_commit_dock_footer_height_hint(330.0);
+        assert!(
+            h_315 < h_330 && (h_330 - h_315 - 20.0).abs() < 0.01,
+            "expected single-row 24.0 vs wrapped 44.0 extras (delta 20.0), got h_315={h_315}, h_330={h_330}"
+        );
     }
 }

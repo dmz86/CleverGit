@@ -149,7 +149,10 @@ pub(crate) fn split_button(
         popup_id,
         &chevron_resp,
         egui::PopupCloseBehavior::CloseOnClick,
-        render_menu,
+        |ui| {
+            ui.set_min_width(175.0);
+            ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), render_menu);
+        },
     );
 
     enabled && primary_resp.clicked()

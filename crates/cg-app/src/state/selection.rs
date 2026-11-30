@@ -1,4 +1,5 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cg_core::{PersistedDiffStyle, WorkspaceConfig};
@@ -11,6 +12,7 @@ use crate::widgets::diff_search::DiffSearchState;
 
 pub(crate) type AgyModelsFetchResult =
     (bool, Result<Vec<cg_providers::AgyModelEntry>, String>);
+pub(crate) type CommitErgonomicsLoadResult = (PathBuf, Option<String>, Vec<(String, String)>);
 
 pub(crate) struct SelectionState {
     // Working Tree Selection & Diff State
@@ -34,9 +36,20 @@ pub(crate) struct SelectionState {
 
     // Commit & AI Composer State
     pub(crate) commit_message: String,
+    pub(crate) repo_commit_drafts: HashMap<PathBuf, String>,
     pub(crate) commit_amend: bool,
     pub(crate) commit_signoff: bool,
     pub(crate) commit_allow_empty: bool,
+    pub(crate) commit_no_verify: bool,
+    pub(crate) commit_template_repo: Option<PathBuf>,
+    pub(crate) commit_template_text: Option<String>,
+    pub(crate) commit_ergonomics_loading: bool,
+    pub(crate) commit_ergonomics_loaded_repo: Option<PathBuf>,
+    pub(crate) repo_contributors: Vec<(String, String)>,
+    pub(crate) co_author_custom_name: String,
+    pub(crate) co_author_custom_email: String,
+    pub(crate) commit_ergonomics_rx:
+        Option<std::sync::mpsc::Receiver<CommitErgonomicsLoadResult>>,
     pub(crate) ai_compose_error: Option<String>,
     pub(crate) ai_diff_explanation: Option<(String, String)>,
     pub(crate) ai_diff_error: Option<String>,
@@ -100,9 +113,19 @@ impl Default for SelectionState {
             max_sbs_code_width: 0.0,
             diff_search: DiffSearchState::default(),
             commit_message: String::new(),
+            repo_commit_drafts: HashMap::new(),
             commit_amend: false,
             commit_signoff: false,
             commit_allow_empty: false,
+            commit_no_verify: false,
+            commit_template_repo: None,
+            commit_template_text: None,
+            commit_ergonomics_loading: false,
+            commit_ergonomics_loaded_repo: None,
+            repo_contributors: Vec::new(),
+            co_author_custom_name: String::new(),
+            co_author_custom_email: String::new(),
+            commit_ergonomics_rx: None,
             ai_compose_error: None,
             ai_diff_explanation: None,
             ai_diff_error: None,
@@ -130,7 +153,7 @@ impl Default for SelectionState {
             index_editor_worktree_buf: String::new(),
             deepgit_investigate_mode: false,
             deepgit_split_ratio: 0.46,
-            deepgit_file_path: "src/engine.rs".to_string(),
+            deepgit_file_path: String::new(),
             deepgit_start_line: 1,
             deepgit_end_line: 14,
             deepgit_anchor_line: None,
@@ -181,10 +204,44 @@ impl SelectionState {
         self.ai_diff_error = None;
     }
 
+    pub(crate) fn save_commit_draft(&mut self, repo: &Path) {
+        let key = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+        if self.commit_message.is_empty() {
+            self.repo_commit_drafts.remove(&key);
+            self.repo_commit_drafts.remove(repo);
+        } else {
+            self.repo_commit_drafts
+                .insert(key, self.commit_message.clone());
+        }
+    }
+
+    pub(crate) fn restore_commit_draft(&mut self, repo: &Path) {
+        let key = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+        self.commit_message = self
+            .repo_commit_drafts
+            .get(&key)
+            .or_else(|| self.repo_commit_drafts.get(repo))
+            .cloned()
+            .unwrap_or_default();
+    }
+
     pub(crate) fn reset_for_repo_switch(&mut self) {
         self.clear_selected_diff();
         self.selected_file_paths.clear();
         self.diff_search.close();
+        self.commit_message.clear();
+        self.commit_amend = false;
+        self.commit_signoff = false;
+        self.commit_allow_empty = false;
+        self.commit_no_verify = false;
+        self.commit_template_repo = None;
+        self.commit_template_text = None;
+        self.commit_ergonomics_loading = false;
+        self.commit_ergonomics_loaded_repo = None;
+        self.repo_contributors.clear();
+        self.co_author_custom_name.clear();
+        self.co_author_custom_email.clear();
+        self.commit_ergonomics_rx = None;
         self.ai_compose_error = None;
         self.commit_graph_focused = false;
         self.log_scroll_to_selected = false;
@@ -198,6 +255,9 @@ impl SelectionState {
         self.selected_commit_file_diff = None;
         self.selected_commit_file_meta = None;
         self.commit_diff_search.close();
+        self.index_editor_path = None;
+        self.index_editor_staged_buf.clear();
+        self.index_editor_worktree_buf.clear();
         self.deepgit_anchor_line = None;
         self.blame_entries.clear();
         self.origin_steps.clear();

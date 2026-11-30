@@ -184,7 +184,11 @@ impl CommitGraphLayout {
             let valid_parents: Vec<&String> = commit
                 .parents
                 .iter()
-                .filter(|p| known_oids.contains_key(p.as_str()))
+                .filter(|p| {
+                    known_oids
+                        .get(p.as_str())
+                        .is_some_and(|&idx| idx > commit_index)
+                })
                 .collect();
 
             if valid_parents.is_empty() {
@@ -471,5 +475,25 @@ mod tests {
         assert!(layout.rows[0].is_unpushed);
         assert!(!layout.rows[1].is_unpushed);
         assert!(!layout.rows[0].has_truncated_parents);
+    }
+
+    #[test]
+    fn test_non_topological_parent_above_commit_index_does_not_spawn_zombie_lane() {
+        // Out-of-order slice where `parent_early` appears at index 0 BEFORE its child at index 1,
+        // followed by unrelated linear commits `m3 -> m2 -> m1`.
+        let commits = vec![
+            make_commit("parent_early", &[], 500),
+            make_commit("child_late", &["parent_early"], 400),
+            make_commit("m3", &["m2"], 300),
+            make_commit("m2", &["m1"], 200),
+            make_commit("m1", &[], 100),
+        ];
+        let layout = CommitGraphLayout::build(&commits, "");
+        assert_eq!(layout.rows.len(), 5);
+        // After `child_late` (row 1), no zombie lane for `parent_early` may remain open!
+        assert_eq!(layout.rows[2].node_lane, 0);
+        assert_eq!(layout.rows[3].node_lane, 0);
+        assert_eq!(layout.rows[4].node_lane, 0);
+        assert_eq!(layout.max_lanes, 1);
     }
 }

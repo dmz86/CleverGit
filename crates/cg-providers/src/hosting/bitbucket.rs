@@ -2,12 +2,13 @@ use anyhow::Result;
 use cg_core::{HostingAccount, HostingProviderKind};
 
 use crate::http::{
-    AuthHeader, MAX_PAGES, append_or_replace_query_param, base64_encode, percent_encode,
-    send_with_auth_fallback,
+    AuthHeader, MAX_PAGES, append_or_replace_query_param, base64_encode, encode_url_path_segment,
+    encode_url_path_segments, percent_encode, resolve_relative_url, send_with_auth_fallback,
 };
 use crate::{
-    CiCheckRun, CiCheckStatus, HostingVerifyResult, MergeStrategy, PrChangedFile, PrCommitItem,
-    PullRequestItem, PullRequestState, RemoteIssueItem, RemoteRepositoryItem, ReviewComment,
+    CiCheckRun, CiCheckStatus, HostingVerifyResult, InlineReviewDraft, MergeStrategy,
+    PrChangedFile, PrCommitItem, PrReviewEvent, PullRequestItem, PullRequestState, RemoteIssueItem,
+    RemoteRepositoryItem, ReviewComment,
 };
 
 pub(crate) fn is_datacenter(account: &HostingAccount) -> bool {
@@ -53,11 +54,20 @@ fn call_bb(
     )
 }
 
-fn split_dc_slug(repo_slug: &str) -> Result<(&str, &str)> {
+fn split_dc_slug(repo_slug: &str) -> Result<(String, String)> {
     let trimmed = repo_slug.trim().trim_matches('/');
-    trimmed
+    let (proj, repo) = trimmed
         .split_once('/')
-        .ok_or_else(|| anyhow::anyhow!("Bitbucket Data Center slug must be '<PROJECT>/<repo>', got '{repo_slug}'"))
+        .filter(|(p, r)| !p.trim().is_empty() && !r.trim().is_empty() && !r.contains('/'))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Bitbucket Data Center slug must be '<PROJECT>/<repo>', got '{repo_slug}'"
+            )
+        })?;
+    Ok((
+        encode_url_path_segment(proj.trim()),
+        encode_url_path_segment(repo.trim()),
+    ))
 }
 
 fn dc_host_root(api_base: &str) -> &str {
@@ -393,7 +403,7 @@ pub(crate) fn fetch_pull_requests(
         return Ok(items);
     }
 
-    let slug = repo_slug.trim_matches('/');
+    let slug = encode_url_path_segments(repo_slug);
     let mut next_url = Some(format!(
         "{base_api}/repositories/{slug}/pullrequests?state=OPEN&state=MERGED&state=DECLINED&state=SUPERSEDED&pagelen=25"
     ));
@@ -411,7 +421,7 @@ pub(crate) fn fetch_pull_requests(
             .get("next")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .and_then(|s| resolve_relative_url(&url, s));
     }
     Ok(items)
 }
@@ -431,11 +441,13 @@ pub(crate) fn create_pull_request(
     if is_datacenter(account) {
         let (proj, repo) = split_dc_slug(repo_slug)?;
         let url = format!("{base_api}/projects/{proj}/repos/{repo}/pull-requests");
+        let clean_src = source_branch.trim().trim_start_matches("refs/heads/");
+        let clean_dst = target_branch.trim().trim_start_matches("refs/heads/");
         let payload = serde_json::json!({
             "title": title,
             "description": description,
-            "fromRef": { "id": format!("refs/heads/{source_branch}") },
-            "toRef": { "id": format!("refs/heads/{target_branch}") },
+            "fromRef": { "id": format!("refs/heads/{clean_src}") },
+            "toRef": { "id": format!("refs/heads/{clean_dst}") },
         });
         let json: serde_json::Value =
             call_bb(account, "POST", &url, token, Some(&payload))?.into_json()?;
@@ -444,7 +456,7 @@ pub(crate) fn create_pull_request(
 
     let url = format!(
         "{base_api}/repositories/{}/pullrequests",
-        repo_slug.trim_matches('/')
+        encode_url_path_segments(repo_slug)
     );
     let payload = serde_json::json!({
         "title": title,
@@ -471,7 +483,7 @@ pub(crate) fn approve_pull_request(
     } else {
         format!(
             "{base_api}/repositories/{}/pullrequests/{pr_number}/approve",
-            repo_slug.trim_matches('/')
+            encode_url_path_segments(repo_slug)
         )
     };
     call_bb(account, "POST", &url, token, Some(&serde_json::json!({})))?;
@@ -490,14 +502,15 @@ pub(crate) fn request_changes_pull_request(
     if is_datacenter(account) {
         let (proj, repo) = split_dc_slug(repo_slug)?;
         let user = account.username.trim();
-        if !user.is_empty() {
-            let url = format!(
-                "{base_api}/projects/{proj}/repos/{repo}/pull-requests/{pr_number}/participants/{}",
-                percent_encode(user)
-            );
-            let payload = serde_json::json!({ "status": "NEEDS_WORK" });
-            call_bb(account, "PUT", &url, token, Some(&payload))?;
+        if user.is_empty() {
+            anyhow::bail!("Bitbucket Data Center requires a configured username to request changes.");
         }
+        let url = format!(
+            "{base_api}/projects/{proj}/repos/{repo}/pull-requests/{pr_number}/participants/{}",
+            encode_url_path_segment(user)
+        );
+        let payload = serde_json::json!({ "status": "NEEDS_WORK" });
+        call_bb(account, "PUT", &url, token, Some(&payload))?;
         if !body_text.trim().is_empty() {
             add_pr_comment(account, api_base, token, repo_slug, pr_number, "", 0, body_text)?;
         }
@@ -506,7 +519,7 @@ pub(crate) fn request_changes_pull_request(
 
     let url = format!(
         "{base_api}/repositories/{}/pullrequests/{pr_number}/request-changes",
-        repo_slug.trim_matches('/')
+        encode_url_path_segments(repo_slug)
     );
     call_bb(account, "POST", &url, token, Some(&serde_json::json!({})))?;
     if !body_text.trim().is_empty() {
@@ -542,7 +555,7 @@ pub(crate) fn merge_pull_request(
     let base_api = api_base.trim_end_matches('/');
     if is_datacenter(account) {
         let (proj, repo) = split_dc_slug(repo_slug)?;
-        let version = fetch_dc_pr_version(account, base_api, token, proj, repo, pr_number);
+        let version = fetch_dc_pr_version(account, base_api, token, &proj, &repo, pr_number);
         let url = format!(
             "{base_api}/projects/{proj}/repos/{repo}/pull-requests/{pr_number}/merge?version={version}"
         );
@@ -557,7 +570,7 @@ pub(crate) fn merge_pull_request(
     };
     let url = format!(
         "{base_api}/repositories/{}/pullrequests/{pr_number}/merge",
-        repo_slug.trim_matches('/')
+        encode_url_path_segments(repo_slug)
     );
     let payload = serde_json::json!({ "merge_strategy": strategy_str });
     call_bb(account, "POST", &url, token, Some(&payload))?;
@@ -574,7 +587,7 @@ pub(crate) fn close_pull_request(
     let base_api = api_base.trim_end_matches('/');
     if is_datacenter(account) {
         let (proj, repo) = split_dc_slug(repo_slug)?;
-        let version = fetch_dc_pr_version(account, base_api, token, proj, repo, pr_number);
+        let version = fetch_dc_pr_version(account, base_api, token, &proj, &repo, pr_number);
         let url = format!(
             "{base_api}/projects/{proj}/repos/{repo}/pull-requests/{pr_number}/decline?version={version}"
         );
@@ -584,10 +597,112 @@ pub(crate) fn close_pull_request(
 
     let url = format!(
         "{base_api}/repositories/{}/pullrequests/{pr_number}/decline",
-        repo_slug.trim_matches('/')
+        encode_url_path_segments(repo_slug)
     );
     call_bb(account, "POST", &url, token, Some(&serde_json::json!({})))?;
     Ok(())
+}
+
+fn collect_dc_comments(
+    comment: &serde_json::Value,
+    file_path: &str,
+    line: usize,
+    side: &Option<String>,
+    root_id: Option<u64>,
+    parent_id: Option<u64>,
+    out: &mut Vec<ReviewComment>,
+) {
+    let cid = comment.get("id").and_then(|v| v.as_u64());
+    let eff_root = root_id.or(cid);
+    let thread_id = eff_root.map(|v| v.to_string());
+    let author = comment
+        .get("author")
+        .and_then(|a| a.get("displayName").or_else(|| a.get("name")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("reviewer")
+        .to_string();
+    let body = comment
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let created_at = comment
+        .get("createdDate")
+        .and_then(|v| v.as_i64())
+        .map(|ms| format!("{}", ms / 1000))
+        .unwrap_or_default();
+    out.push(ReviewComment {
+        id: cid,
+        thread_id,
+        in_reply_to: parent_id,
+        side: side.clone(),
+        author,
+        file_path: file_path.to_string(),
+        line,
+        body,
+        created_at,
+    });
+    if let Some(replies) = comment.get("comments").and_then(|v| v.as_array()) {
+        for reply in replies {
+            collect_dc_comments(reply, file_path, line, side, eff_root, cid, out);
+        }
+    }
+}
+
+fn parse_cloud_comment(c: &serde_json::Value) -> ReviewComment {
+    let id = c.get("id").and_then(|v| v.as_u64());
+    let in_reply_to = c
+        .get("parent")
+        .and_then(|p| p.get("id"))
+        .and_then(|v| v.as_u64());
+    let thread_id = in_reply_to.or(id).map(|v| v.to_string());
+    let author = c
+        .get("user")
+        .and_then(|u| u.get("display_name").or_else(|| u.get("nickname")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("reviewer")
+        .to_string();
+    let inline = c.get("inline");
+    let file_path = inline
+        .and_then(|i| i.get("path"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let to_line = inline.and_then(|i| i.get("to")).and_then(|v| v.as_u64());
+    let from_line = inline.and_then(|i| i.get("from")).and_then(|v| v.as_u64());
+    let (line, side) = if let Some(to) = to_line {
+        (to as usize, Some("RIGHT".to_string()))
+    } else if let Some(from) = from_line {
+        (from as usize, Some("LEFT".to_string()))
+    } else if !file_path.is_empty() {
+        (0, Some("RIGHT".to_string()))
+    } else {
+        (0, None)
+    };
+    let body = c
+        .get("content")
+        .and_then(|ct| ct.get("raw"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let created_at = c
+        .get("created_on")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(10)
+        .collect();
+    ReviewComment {
+        id,
+        thread_id,
+        in_reply_to,
+        side,
+        author,
+        file_path,
+        line,
+        body,
+        created_at,
+    }
 }
 
 pub(crate) fn fetch_pr_comments(
@@ -613,12 +728,6 @@ pub(crate) fn fetch_pr_comments(
                 let Some(c) = act.get("comment") else {
                     continue;
                 };
-                let author = c
-                    .get("author")
-                    .and_then(|a| a.get("displayName").or_else(|| a.get("name")))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("reviewer")
-                    .to_string();
                 let anchor = act.get("commentAnchor");
                 let file_path = anchor
                     .and_then(|a| a.get("path"))
@@ -629,18 +738,18 @@ pub(crate) fn fetch_pr_comments(
                     .and_then(|a| a.get("line"))
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0) as usize;
-                let body = c
-                    .get("text")
+                let side = anchor
+                    .and_then(|a| a.get("fileType"))
                     .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                out.push(ReviewComment {
-                    author,
-                    file_path,
-                    line,
-                    body,
-                    created_at: String::new(),
-                });
+                    .map(|ft| {
+                        if ft.eq_ignore_ascii_case("FROM") {
+                            "LEFT".to_string()
+                        } else {
+                            "RIGHT".to_string()
+                        }
+                    })
+                    .or_else(|| (!file_path.is_empty()).then(|| "RIGHT".to_string()));
+                collect_dc_comments(c, &file_path, line, &side, None, None, &mut out);
             }
         }
         return Ok(out);
@@ -648,7 +757,7 @@ pub(crate) fn fetch_pr_comments(
 
     let mut next_url = Some(format!(
         "{base_api}/repositories/{}/pullrequests/{pr_number}/comments?pagelen=50",
-        repo_slug.trim_matches('/')
+        encode_url_path_segments(repo_slug)
     ));
     for _page in 0..MAX_PAGES {
         let Some(url) = next_url.take() else {
@@ -657,51 +766,67 @@ pub(crate) fn fetch_pr_comments(
         let json: serde_json::Value = call_bb(account, "GET", &url, token, None)?.into_json()?;
         if let Some(arr) = json.get("values").and_then(|v| v.as_array()) {
             for c in arr {
-                let author = c
-                    .get("user")
-                    .and_then(|u| u.get("display_name").or_else(|| u.get("nickname")))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("reviewer")
-                    .to_string();
-                let inline = c.get("inline");
-                let file_path = inline
-                    .and_then(|i| i.get("path"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let line = inline
-                    .and_then(|i| i.get("to").or_else(|| i.get("from")))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize;
-                let body = c
-                    .get("content")
-                    .and_then(|ct| ct.get("raw"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let created_at = c
-                    .get("created_on")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .chars()
-                    .take(10)
-                    .collect();
-                out.push(ReviewComment {
-                    author,
-                    file_path,
-                    line,
-                    body,
-                    created_at,
-                });
+                out.push(parse_cloud_comment(c));
             }
         }
         next_url = json
             .get("next")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .and_then(|s| resolve_relative_url(&url, s));
     }
     Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn post_inline_comment_with_side(
+    account: &HostingAccount,
+    api_base: &str,
+    token: &str,
+    repo_slug: &str,
+    pr_number: u64,
+    file_path: &str,
+    line: usize,
+    side: &str,
+    body_text: &str,
+) -> Result<()> {
+    let base_api = api_base.trim_end_matches('/');
+    if file_path.trim().trim_start_matches('/').is_empty() {
+        anyhow::bail!("Inline review comment file_path cannot be empty");
+    }
+    let is_left = side.eq_ignore_ascii_case("LEFT");
+    let line_num = line.max(1);
+    if is_datacenter(account) {
+        let (proj, repo) = split_dc_slug(repo_slug)?;
+        let url = format!("{base_api}/projects/{proj}/repos/{repo}/pull-requests/{pr_number}/comments");
+        let payload = serde_json::json!({
+            "text": body_text,
+            "anchor": {
+                "path": file_path.trim(),
+                "line": line_num,
+                "lineType": if is_left { "REMOVED" } else { "ADDED" },
+                "fileType": if is_left { "FROM" } else { "TO" },
+            }
+        });
+        call_bb(account, "POST", &url, token, Some(&payload))?;
+        return Ok(());
+    }
+
+    let url = format!(
+        "{base_api}/repositories/{}/pullrequests/{pr_number}/comments",
+        encode_url_path_segments(repo_slug)
+    );
+    let inline = if is_left {
+        serde_json::json!({ "path": file_path.trim(), "from": line_num })
+    } else {
+        serde_json::json!({ "path": file_path.trim(), "to": line_num })
+    };
+    let payload = serde_json::json!({
+        "content": { "raw": body_text },
+        "inline": inline,
+    });
+    call_bb(account, "POST", &url, token, Some(&payload))?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -716,40 +841,291 @@ pub(crate) fn add_pr_comment(
     body_text: &str,
 ) -> Result<()> {
     let base_api = api_base.trim_end_matches('/');
+    if file_path.trim().is_empty() {
+        if is_datacenter(account) {
+            let (proj, repo) = split_dc_slug(repo_slug)?;
+            let url = format!(
+                "{base_api}/projects/{proj}/repos/{repo}/pull-requests/{pr_number}/comments"
+            );
+            let payload = serde_json::json!({ "text": body_text });
+            call_bb(account, "POST", &url, token, Some(&payload))?;
+        } else {
+            let url = format!(
+                "{base_api}/repositories/{}/pullrequests/{pr_number}/comments",
+                encode_url_path_segments(repo_slug)
+            );
+            let payload = serde_json::json!({ "content": { "raw": body_text } });
+            call_bb(account, "POST", &url, token, Some(&payload))?;
+        }
+        return Ok(());
+    }
+    post_inline_comment_with_side(
+        account, api_base, token, repo_slug, pr_number, file_path, line, "RIGHT", body_text,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn submit_pr_review(
+    account: &HostingAccount,
+    api_base: &str,
+    token: &str,
+    repo_slug: &str,
+    pr_number: u64,
+    event: PrReviewEvent,
+    body_text: &str,
+    inline_comments: &[InlineReviewDraft],
+) -> Result<()> {
+    if event == PrReviewEvent::RequestChanges
+        && is_datacenter(account)
+        && account.username.trim().is_empty()
+    {
+        anyhow::bail!("Bitbucket Data Center requires a configured username to request changes.");
+    }
+
+    for draft in inline_comments {
+        post_inline_comment_with_side(
+            account,
+            api_base,
+            token,
+            repo_slug,
+            pr_number,
+            &draft.file_path,
+            draft.line,
+            &draft.side,
+            &draft.body,
+        )?;
+    }
+
+    if !body_text.trim().is_empty() {
+        add_pr_comment(
+            account,
+            api_base,
+            token,
+            repo_slug,
+            pr_number,
+            "",
+            0,
+            body_text.trim(),
+        )?;
+    }
+
+    let base_api = api_base.trim_end_matches('/');
+    match event {
+        PrReviewEvent::Approve => {
+            approve_pull_request(account, api_base, token, repo_slug, pr_number)?;
+        }
+        PrReviewEvent::RequestChanges => {
+            if is_datacenter(account) {
+                let (proj, repo) = split_dc_slug(repo_slug)?;
+                let user = account.username.trim();
+                if user.is_empty() {
+                    anyhow::bail!(
+                        "Bitbucket Data Center requires a configured username to request changes."
+                    );
+                }
+                let url = format!(
+                    "{base_api}/projects/{proj}/repos/{repo}/pull-requests/{pr_number}/participants/{}",
+                    encode_url_path_segment(user)
+                );
+                let payload = serde_json::json!({ "status": "NEEDS_WORK" });
+                call_bb(account, "PUT", &url, token, Some(&payload))?;
+            } else {
+                let url = format!(
+                    "{base_api}/repositories/{}/pullrequests/{pr_number}/request-changes",
+                    encode_url_path_segments(repo_slug)
+                );
+                call_bb(account, "POST", &url, token, Some(&serde_json::json!({})))?;
+            }
+        }
+        PrReviewEvent::Comment => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn reply_to_pr_comment(
+    account: &HostingAccount,
+    api_base: &str,
+    token: &str,
+    repo_slug: &str,
+    pr_number: u64,
+    thread_or_comment_id: &str,
+    body_text: &str,
+) -> Result<ReviewComment> {
+    let cid: u64 = thread_or_comment_id
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|&id| id > 0)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid Bitbucket parent comment ID '{}': expected positive integer",
+                thread_or_comment_id.trim()
+            )
+        })?;
+    let base_api = api_base.trim_end_matches('/');
     if is_datacenter(account) {
         let (proj, repo) = split_dc_slug(repo_slug)?;
-        let url = format!("{base_api}/projects/{proj}/repos/{repo}/pull-requests/{pr_number}/comments");
-        let payload = if file_path.trim().is_empty() {
-            serde_json::json!({ "text": body_text })
-        } else {
-            serde_json::json!({
-                "text": body_text,
-                "anchor": {
-                    "path": file_path,
-                    "line": line.max(1),
-                    "lineType": "ADDED",
-                    "fileType": "TO",
+        let url =
+            format!("{base_api}/projects/{proj}/repos/{repo}/pull-requests/{pr_number}/comments");
+        let payload = serde_json::json!({
+            "text": body_text,
+            "parent": { "id": cid },
+        });
+        let c: serde_json::Value =
+            call_bb(account, "POST", &url, token, Some(&payload))?.into_json()?;
+        let id = c.get("id").and_then(|v| v.as_u64());
+        let anchor = c.get("anchor");
+        let file_path = anchor
+            .and_then(|a| a.get("path"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let line = anchor
+            .and_then(|a| a.get("line"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let side = anchor
+            .and_then(|a| a.get("fileType"))
+            .and_then(|v| v.as_str())
+            .map(|ft| {
+                if ft.eq_ignore_ascii_case("FROM") {
+                    "LEFT".to_string()
+                } else {
+                    "RIGHT".to_string()
                 }
-            })
-        };
-        call_bb(account, "POST", &url, token, Some(&payload))?;
-        return Ok(());
+            });
+        let author = c
+            .get("author")
+            .and_then(|a| a.get("displayName").or_else(|| a.get("name")))
+            .and_then(|v| v.as_str())
+            .unwrap_or("reviewer")
+            .to_string();
+        let body = c
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or(body_text)
+            .to_string();
+        let created_at = c
+            .get("createdDate")
+            .and_then(|v| v.as_i64())
+            .map(|ms| format!("{}", ms / 1000))
+            .unwrap_or_default();
+        return Ok(ReviewComment {
+            id,
+            thread_id: Some(cid.to_string()),
+            in_reply_to: Some(cid),
+            side,
+            author,
+            file_path,
+            line,
+            body,
+            created_at,
+        });
     }
 
     let url = format!(
         "{base_api}/repositories/{}/pullrequests/{pr_number}/comments",
-        repo_slug.trim_matches('/')
+        encode_url_path_segments(repo_slug)
     );
-    let payload = if file_path.trim().is_empty() {
-        serde_json::json!({ "content": { "raw": body_text } })
-    } else {
-        serde_json::json!({
-            "content": { "raw": body_text },
-            "inline": { "path": file_path, "to": line.max(1) }
-        })
-    };
-    call_bb(account, "POST", &url, token, Some(&payload))?;
-    Ok(())
+    let payload = serde_json::json!({
+        "content": { "raw": body_text },
+        "parent": { "id": cid },
+    });
+    let json: serde_json::Value =
+        call_bb(account, "POST", &url, token, Some(&payload))?.into_json()?;
+    let mut comment = parse_cloud_comment(&json);
+    if comment.in_reply_to.is_none() {
+        comment.in_reply_to = Some(cid);
+        comment.thread_id = Some(cid.to_string());
+    }
+    if comment.thread_id.is_none() {
+        comment.thread_id = Some(cid.to_string());
+    }
+    if comment.body.is_empty() {
+        comment.body = body_text.to_string();
+    }
+    Ok(comment)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_pull_request(
+    account: &HostingAccount,
+    api_base: &str,
+    token: &str,
+    repo_slug: &str,
+    pr_number: u64,
+    title: Option<&str>,
+    body: Option<&str>,
+    target_branch: Option<&str>,
+) -> Result<PullRequestItem> {
+    let base_api = api_base.trim_end_matches('/');
+    if is_datacenter(account) {
+        let (proj, repo) = split_dc_slug(repo_slug)?;
+        let url = format!("{base_api}/projects/{proj}/repos/{repo}/pull-requests/{pr_number}");
+        let current: serde_json::Value =
+            call_bb(account, "GET", &url, token, None)?.into_json()?;
+        let version = current.get("version").and_then(|v| v.as_u64()).unwrap_or(0);
+        let eff_title = title
+            .map(|t| t.trim().to_string())
+            .unwrap_or_else(|| {
+                current
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            });
+        let mut map = serde_json::Map::new();
+        map.insert("version".to_string(), serde_json::json!(version));
+        map.insert("title".to_string(), serde_json::json!(eff_title));
+        if let Some(b) = body {
+            map.insert("description".to_string(), serde_json::json!(b));
+        } else if let Some(existing_desc) = current.get("description").and_then(|v| v.as_str()) {
+            map.insert("description".to_string(), serde_json::json!(existing_desc));
+        }
+        if let Some(tb) = target_branch {
+            let clean = tb.trim().trim_start_matches("refs/heads/");
+            map.insert(
+                "toRef".to_string(),
+                serde_json::json!({ "id": format!("refs/heads/{clean}") }),
+            );
+        }
+        let updated: serde_json::Value = call_bb(
+            account,
+            "PUT",
+            &url,
+            token,
+            Some(&serde_json::Value::Object(map)),
+        )?
+        .into_json()?;
+        return Ok(parse_dc_pr(&updated));
+    }
+
+    let url = format!(
+        "{base_api}/repositories/{}/pullrequests/{pr_number}",
+        encode_url_path_segments(repo_slug)
+    );
+    let mut map = serde_json::Map::new();
+    if let Some(t) = title {
+        map.insert("title".to_string(), serde_json::json!(t.trim()));
+    }
+    if let Some(b) = body {
+        map.insert("description".to_string(), serde_json::json!(b));
+    }
+    if let Some(tb) = target_branch {
+        map.insert(
+            "destination".to_string(),
+            serde_json::json!({ "branch": { "name": tb.trim() } }),
+        );
+    }
+    let updated: serde_json::Value = call_bb(
+        account,
+        "PUT",
+        &url,
+        token,
+        Some(&serde_json::Value::Object(map)),
+    )?
+    .into_json()?;
+    Ok(parse_cloud_pr(&updated))
 }
 
 pub(crate) fn fetch_pr_commits(
@@ -766,7 +1142,7 @@ pub(crate) fn fetch_pr_commits(
     } else {
         format!(
             "{base_api}/repositories/{}/pullrequests/{pr_number}/commits?pagelen=50",
-            repo_slug.trim_matches('/')
+            encode_url_path_segments(repo_slug)
         )
     };
     let json: serde_json::Value = call_bb(account, "GET", &url, token, None)?.into_json()?;
@@ -863,7 +1239,7 @@ pub(crate) fn fetch_pr_diff(
 
     let url = format!(
         "{base_api}/repositories/{}/pullrequests/{pr_number}/diffstat?pagelen=50",
-        repo_slug.trim_matches('/')
+        encode_url_path_segments(repo_slug)
     );
     let json: serde_json::Value = call_bb(account, "GET", &url, token, None)?.into_json()?;
     let arr = json
@@ -912,12 +1288,14 @@ pub(crate) fn fetch_ci_checks(
             .get("fromRef")
             .and_then(|r| r.get("latestCommit"))
             .and_then(|v| v.as_str())
-            .unwrap_or("");
+            .unwrap_or("")
+            .trim();
         if commit.is_empty() {
             return Ok(Vec::new());
         }
         let host_root = dc_host_root(base_api);
-        let url = format!("{host_root}/rest/build-status/1.0/commits/{commit}");
+        let commit_enc = encode_url_path_segment(commit);
+        let url = format!("{host_root}/rest/build-status/1.0/commits/{commit_enc}");
         let json: serde_json::Value = call_bb(account, "GET", &url, token, None)?.into_json()?;
         let arr = json
             .get("values")
@@ -954,7 +1332,7 @@ pub(crate) fn fetch_ci_checks(
 
     let url = format!(
         "{base_api}/repositories/{}/pullrequests/{pr_number}/statuses",
-        repo_slug.trim_matches('/')
+        encode_url_path_segments(repo_slug)
     );
     let json: serde_json::Value = call_bb(account, "GET", &url, token, None)?.into_json()?;
     let arr = json
@@ -1003,7 +1381,7 @@ pub(crate) fn list_issues(
     let url = format!(
         "{}/repositories/{}/issues?pagelen=30",
         api_base.trim_end_matches('/'),
-        repo_slug.trim_matches('/')
+        encode_url_path_segments(repo_slug)
     );
     let json: serde_json::Value = call_bb(account, "GET", &url, token, None)?.into_json()?;
     let arr = json
@@ -1062,7 +1440,7 @@ pub(crate) fn create_issue(
     let url = format!(
         "{}/repositories/{}/issues",
         api_base.trim_end_matches('/'),
-        repo_slug.trim_matches('/')
+        encode_url_path_segments(repo_slug)
     );
     let payload = serde_json::json!({ "title": title, "content": { "raw": body_text } });
     let i: serde_json::Value =
@@ -1098,7 +1476,7 @@ pub(crate) fn close_issue(
     let url = format!(
         "{}/repositories/{}/issues/{issue_number}",
         api_base.trim_end_matches('/'),
-        repo_slug.trim_matches('/')
+        encode_url_path_segments(repo_slug)
     );
     let payload = serde_json::json!({ "state": "closed" });
     call_bb(account, "PUT", &url, token, Some(&payload))?;
@@ -1123,7 +1501,7 @@ pub(crate) fn create_remote_branch(
     }
     let url = format!(
         "{base_api}/repositories/{}/refs/branches",
-        repo_slug.trim_matches('/')
+        encode_url_path_segments(repo_slug)
     );
     let payload = serde_json::json!({ "name": branch_name, "target": { "hash": from_hash } });
     call_bb(account, "POST", &url, token, Some(&payload))?;
@@ -1146,7 +1524,8 @@ pub(crate) fn create_remote_repository(
         } else {
             (account.username.trim(), name)
         };
-        let url = format!("{base_api}/projects/{proj}/repos");
+        let proj_enc = encode_url_path_segment(proj.trim());
+        let url = format!("{base_api}/projects/{proj_enc}/repos");
         let payload = serde_json::json!({ "name": repo_name, "scmId": "git", "public": !private });
         let json: serde_json::Value =
             call_bb(account, "POST", &url, token, Some(&payload))?.into_json()?;
@@ -1156,15 +1535,16 @@ pub(crate) fn create_remote_repository(
             .ok_or_else(|| anyhow::anyhow!("Empty Bitbucket DC repo creation response"));
     }
 
-    let slug = if name.contains('/') {
+    let raw_slug = if name.contains('/') {
         name.to_string()
     } else {
-        let ws = candidate_workspaces(account, base_api)
+        let ws = candidate_workspaces(account, base_api, token)
             .into_iter()
             .next()
             .unwrap_or_else(|| account.username.trim().to_string());
         format!("{ws}/{name}")
     };
+    let slug = encode_url_path_segments(&raw_slug);
     let url = format!("{base_api}/repositories/{slug}");
     let payload = serde_json::json!({
         "scm": "git",
@@ -1228,12 +1608,13 @@ pub(crate) fn list_user_repositories(
         }
     }
 
-    let candidates = candidate_workspaces(account, base_api);
+    let candidates = candidate_workspaces(account, base_api, token);
     let mut all_arr: Vec<serde_json::Value> = Vec::new();
     let mut seen_full_names = std::collections::HashSet::new();
     for ws in candidates {
+        let ws_enc = encode_url_path_segment(&ws);
         let mut next_url = Some(format!(
-            "{base_api}/repositories/{ws}?pagelen=100&sort=-updated_on"
+            "{base_api}/repositories/{ws_enc}?pagelen=100&sort=-updated_on"
         ));
         for _page in 0..MAX_PAGES {
             let Some(ws_url) = next_url.take() else {
@@ -1261,7 +1642,7 @@ pub(crate) fn list_user_repositories(
                 .get("next")
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
-                .map(str::to_string);
+                .and_then(|s| resolve_relative_url(&ws_url, s));
         }
     }
     Ok(parse_cloud_repos(all_arr))
@@ -1299,7 +1680,7 @@ pub(crate) fn search_provider_repositories(
         }
     }
 
-    let mut workspaces_to_search = candidate_workspaces(account, base_api);
+    let mut workspaces_to_search = candidate_workspaces(account, base_api, token);
     let mut repo_term = q_raw.to_string();
     if let Some((ws_part, rest_part)) = q_raw.split_once('/') {
         let ws_clean = ws_part.trim().to_lowercase();
@@ -1320,11 +1701,13 @@ pub(crate) fn search_provider_repositories(
     let mut all_arr: Vec<serde_json::Value> = Vec::new();
     let mut seen_full_names = std::collections::HashSet::new();
     for ws in &workspaces_to_search {
+        let ws_enc = encode_url_path_segment(ws);
         let url = if repo_term.is_empty() || ws.eq_ignore_ascii_case(&repo_term) {
-            format!("{base_api}/repositories/{ws}?pagelen=50&sort=-updated_on")
+            format!("{base_api}/repositories/{ws_enc}?pagelen=50&sort=-updated_on")
         } else {
-            let filter_q = percent_encode(&format!("name ~ \"{}\"", repo_term.replace('"', "")));
-            format!("{base_api}/repositories/{ws}?pagelen=50&sort=-updated_on&q={filter_q}")
+            let escaped_term = repo_term.replace('\\', "\\\\").replace('"', "\\\"");
+            let filter_q = percent_encode(&format!("name ~ \"{escaped_term}\""));
+            format!("{base_api}/repositories/{ws_enc}?pagelen=50&sort=-updated_on&q={filter_q}")
         };
         if let Ok(resp) = call_bb(account, "GET", &url, token, None)
             && let Ok(json) = resp.into_json::<serde_json::Value>()
@@ -1398,7 +1781,7 @@ fn extract_workspace_candidates_from_identity(identity: &str) -> Vec<String> {
     out
 }
 
-fn candidate_workspaces(account: &HostingAccount, api_base: &str) -> Vec<String> {
+fn candidate_workspaces(account: &HostingAccount, api_base: &str, token: &str) -> Vec<String> {
     let mut out = Vec::new();
     let add = |list: &mut Vec<String>, s: &str| {
         let c = s.trim().to_lowercase();
@@ -1415,7 +1798,7 @@ fn candidate_workspaces(account: &HostingAccount, api_base: &str) -> Vec<String>
     for cand in extract_workspace_candidates_from_identity(&account.username) {
         add(&mut out, &cand);
     }
-    let token = account.token.trim();
+    let token = token.trim();
     if !token.is_empty() {
         if let Ok(resp) = call_bb(
             account,

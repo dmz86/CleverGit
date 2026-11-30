@@ -256,17 +256,47 @@ impl CleverGitApp {
         }
     }
 
-    fn render_pref_ai_common_controls(
+    fn render_pref_ai_language_row(
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         tr: &'static I18n,
     ) {
-        egui::Grid::new("pref_ai_common_grid")
-            .num_columns(2)
-            .spacing([14.0, 8.0])
-            .show(ui, |ui| {
-                ui.label(tr.pref_ai_commit_lang);
+        let gui_lang = self.config.language.resolve();
+        let accent_col = to_color32(self.palette.accent);
+        let muted_col = to_color32(self.palette.text_muted);
+
+        ui.vertical(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .checkbox(
+                        &mut self.config.ai.follow_gui_language,
+                        tr.pref_ai_follow_gui_lang,
+                    )
+                    .changed()
+                {
+                    self.save_config_async();
+                }
+                if self.config.ai.follow_gui_language {
+                    let pill_txt = format!("{} [{}]", gui_lang.native_name(), gui_lang.code());
+                    egui::Frame::NONE
+                        .fill(accent_col.gamma_multiply(0.14))
+                        .stroke(Stroke::new(1.0, accent_col.gamma_multiply(0.55)))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(egui::Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(pill_txt).size(11.0).strong().color(accent_col));
+                        });
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.add_enabled_ui(!self.config.ai.follow_gui_language, |ui| {
+                ui.label(
+                    RichText::new(tr.pref_ai_manual_lang_override)
+                        .size(11.5)
+                        .color(muted_col),
+                );
                 ui.horizontal_wrapped(|ui| {
                     for &(code, lbl) in &[
                         ("en", "EN"),
@@ -294,6 +324,22 @@ impl CleverGitApp {
                         self.mark_config_dirty(ctx);
                     }
                 });
+            });
+        });
+    }
+
+    fn render_pref_ai_common_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        tr: &'static I18n,
+    ) {
+        egui::Grid::new("pref_ai_common_grid")
+            .num_columns(2)
+            .spacing([14.0, 8.0])
+            .show(ui, |ui| {
+                ui.label(tr.pref_ai_commit_lang);
+                self.render_pref_ai_language_row(ui, ctx, tr);
                 ui.end_row();
 
                 ui.label(tr.pref_ai_timeout_ollama);

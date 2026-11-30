@@ -1,4 +1,7 @@
+use std::collections::HashMap;
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -6,8 +9,8 @@ use cg_core::{HostingAccount, HostingProviderKind};
 
 use crate::hosting::verify_account_connection;
 use crate::http::{
-    base64_encode, base64url_encode_no_pad, map_ureq_error, now_unix_secs, percent_decode,
-    percent_encode, sha256_bytes, shared_http_agent,
+    HttpStatusError, base64_encode, base64url_encode_no_pad, map_ureq_error, now_unix_secs,
+    percent_decode, percent_encode, sha256_bytes, shared_http_agent,
 };
 use crate::url_parse::open_url_in_browser;
 use crate::{HostingVerifyResult, OAuthTokenBundle};
@@ -111,6 +114,7 @@ pub(crate) fn parse_oauth_callback_request(
     OAuthCallbackAction::ProviderError("Missing authorization code in OAuth callback".to_string())
 }
 
+#[cfg(test)]
 pub(crate) fn accept_oauth_callback(
     listener: &TcpListener,
     provider_label: &str,
@@ -118,11 +122,32 @@ pub(crate) fn accept_oauth_callback(
     redirect_uri: &str,
     timeout: Duration,
 ) -> Result<String> {
+    accept_oauth_callback_with_cancel(
+        listener,
+        provider_label,
+        expected_state,
+        redirect_uri,
+        timeout,
+        None,
+    )
+}
+
+pub(crate) fn accept_oauth_callback_with_cancel(
+    listener: &TcpListener,
+    provider_label: &str,
+    expected_state: &str,
+    redirect_uri: &str,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<String> {
     use std::io::{Read, Write};
     use std::time::Instant;
 
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            anyhow::bail!("OAuth authorization cancelled");
+        }
         match listener.accept() {
             Ok((mut stream, _addr)) => {
                 let _ = stream.set_nonblocking(false);
@@ -226,10 +251,29 @@ fn broker_provider_slug(kind: HostingProviderKind) -> Option<&'static str> {
     }
 }
 
-fn should_use_oauth_broker(kind: HostingProviderKind, base: &str, client_secret: &str) -> bool {
+fn is_canonical_cloud_host(kind: HostingProviderKind, base: &str) -> bool {
+    let host = cg_core::extract_url_host(base);
+    match kind {
+        HostingProviderKind::Bitbucket => host == "bitbucket.org",
+        HostingProviderKind::GitHub => host == "github.com",
+        HostingProviderKind::GitLab => host == "gitlab.com",
+        HostingProviderKind::Codeberg => host == "codeberg.org",
+        HostingProviderKind::GiteaForgejo => host == "gitea.com",
+        HostingProviderKind::SelfHostedGit | HostingProviderKind::AzureDevOps => false,
+    }
+}
+
+fn should_use_oauth_broker(
+    kind: HostingProviderKind,
+    base: &str,
+    custom_client_id: &str,
+    client_secret: &str,
+) -> bool {
     client_secret.is_empty()
+        && custom_client_id.trim().is_empty()
         && broker_provider_slug(kind).is_some()
         && base.starts_with("https://")
+        && is_canonical_cloud_host(kind, base)
 }
 
 pub(crate) fn resolve_oauth_client_credentials(
@@ -337,6 +381,13 @@ fn post_oauth_broker_json(
         .timeout(Duration::from_secs(12))
         .send_json(payload.clone())
         .map_err(|e| map_ureq_error("CleverGit OAuth Broker", e, secret_to_redact))?;
+    if !(200..300).contains(&resp.status()) {
+        return Err(map_ureq_error(
+            "CleverGit OAuth Broker",
+            ureq::Error::Status(resp.status(), resp),
+            secret_to_redact,
+        ));
+    }
     Ok(resp.into_json()?)
 }
 
@@ -356,7 +407,11 @@ fn post_oauth_form(
         req = req.set("Authorization", &format!("Basic {basic}"));
     }
     let _ = secret_to_redact;
-    req.send_string(form_body).map_err(Box::new)
+    let resp = req.send_string(form_body).map_err(Box::new)?;
+    if !(200..300).contains(&resp.status()) {
+        return Err(Box::new(ureq::Error::Status(resp.status(), resp)));
+    }
+    Ok(resp)
 }
 
 fn parse_oauth_token_json(
@@ -405,6 +460,25 @@ pub(crate) fn run_oauth_browser_flow_with_tokens(
     custom_client_id: &str,
     custom_client_secret: &str,
 ) -> Result<(OAuthTokenBundle, HostingVerifyResult)> {
+    run_oauth_browser_flow_with_tokens_cancel(
+        kind,
+        host_url,
+        custom_client_id,
+        custom_client_secret,
+        None,
+    )
+}
+
+pub(crate) fn run_oauth_browser_flow_with_tokens_cancel(
+    kind: HostingProviderKind,
+    host_url: &str,
+    custom_client_id: &str,
+    custom_client_secret: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<(OAuthTokenBundle, HostingVerifyResult)> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        anyhow::bail!("OAuth authorization cancelled");
+    }
     let mut listener_and_port = None;
     for port in 60013..=60045u16 {
         if let Ok(l) = TcpListener::bind(("127.0.0.1", port)) {
@@ -473,19 +547,23 @@ pub(crate) fn run_oauth_browser_flow_with_tokens(
 
     open_url_in_browser(&authorize_url)?;
 
-    let code = accept_oauth_callback(
+    let code = accept_oauth_callback_with_cancel(
         &listener,
         kind.label(),
         &expected_state,
         &redirect_uri,
         Duration::from_secs(120),
+        cancel,
     )?;
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        anyhow::bail!("OAuth authorization cancelled");
+    }
 
     let encoded_code = percent_encode(&code);
     let encoded_csec = percent_encode(&client_secret);
     let encoded_verifier = percent_encode(&pkce_verifier);
 
-    let bundle = if should_use_oauth_broker(kind, base, &client_secret)
+    let bundle = if should_use_oauth_broker(kind, base, custom_client_id, &client_secret)
         && let Some(slug) = broker_provider_slug(kind)
     {
         let payload = serde_json::json!({
@@ -591,6 +669,7 @@ pub(crate) fn run_oauth_browser_flow_with_tokens(
     };
 
     let temp_account = HostingAccount {
+        account_id: String::new(),
         kind,
         provider_name: kind.label().to_string(),
         host_url: base.to_string(),
@@ -609,19 +688,17 @@ pub(crate) fn run_oauth_browser_flow_with_tokens(
             }
             r
         }
-        Err(_) => {
-            let scopes_label = if bundle.scopes.is_empty() {
-                "oauth2, repository, pullrequest".to_string()
-            } else {
-                bundle.scopes.clone()
-            };
+        Err(verify_err) => {
+            if is_unauthorized_error(&verify_err) {
+                return Err(verify_err);
+            }
             HostingVerifyResult {
-                verified: true,
-                username: "x-token-auth".to_string(),
+                verified: false,
+                username: String::new(),
                 display_name: format!("{} OAuth2", kind.label()),
-                scopes_or_info: scopes_label.clone(),
+                scopes_or_info: bundle.scopes.clone(),
                 summary_message: format!(
-                    "Connected to {} via OAuth2 (scopes: {scopes_label})",
+                    "OAuth2 token received for {}, but API verification failed: {verify_err}",
                     kind.label()
                 ),
             }
@@ -641,21 +718,77 @@ pub(crate) fn run_oauth_browser_flow(
     Ok((bundle.access_token, verify))
 }
 
+struct RotatedTokenSnapshot {
+    consumed_refresh_token: String,
+    access_token: String,
+    new_refresh_token: String,
+    expires_at: Option<i64>,
+}
+
+static REFRESH_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+static ROTATED_TOKENS: OnceLock<Mutex<HashMap<String, RotatedTokenSnapshot>>> = OnceLock::new();
+
+fn account_refresh_lock_key(account: &HostingAccount) -> String {
+    if !account.account_id.trim().is_empty() {
+        format!("id:{}", account.account_id.trim())
+    } else {
+        format!(
+            "{:?}:{}:{}",
+            account.effective_kind(),
+            account.host_url.trim().to_ascii_lowercase(),
+            account.username.trim().to_ascii_lowercase()
+        )
+    }
+}
+
+fn acquire_account_refresh_mutex(key: &str) -> Arc<Mutex<()>> {
+    let map = REFRESH_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(key.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
 pub(crate) fn refresh_oauth_token(
     account: &mut HostingAccount,
     client_id: &str,
     client_secret: &str,
 ) -> Result<String> {
-    let refresh_tok = if !account.refresh_token.trim().is_empty() {
-        account.refresh_token.trim().to_string()
-    } else if !account.token.trim().is_empty() {
-        account.token.trim().to_string()
-    } else {
+    if account.refresh_token.trim().is_empty() {
         anyhow::bail!(
-            "No refresh_token or access token available for {}",
+            "No OAuth2 refresh_token available for {}",
             account.provider_name
         );
-    };
+    }
+
+    let lock_key = account_refresh_lock_key(account);
+    let acct_mutex = acquire_account_refresh_mutex(&lock_key);
+    let _acct_guard = acct_mutex.lock().unwrap_or_else(|e| e.into_inner());
+
+    let refresh_tok = account.refresh_token.trim().to_string();
+    if refresh_tok.is_empty() {
+        anyhow::bail!(
+            "No OAuth2 refresh_token available for {}",
+            account.provider_name
+        );
+    }
+
+    // Deduplicate concurrent refresh attempts holding the same single-use rotating refresh_token
+    if let Some(cache) = ROTATED_TOKENS.get()
+        && let Ok(guard) = cache.lock()
+        && let Some(snap) = guard.get(&lock_key)
+        && snap.consumed_refresh_token == refresh_tok
+        && snap.expires_at.is_none_or(|exp| now_unix_secs() < exp - 30)
+    {
+        account.token = snap.access_token.clone();
+        account.refresh_token = snap.new_refresh_token.clone();
+        if snap.expires_at.is_some() {
+            account.expires_at = snap.expires_at;
+        }
+        return Ok(snap.access_token.clone());
+    }
 
     let kind = account.effective_kind();
     let (cid, csec) = resolve_oauth_client_credentials(kind, client_id, client_secret)?;
@@ -667,7 +800,7 @@ pub(crate) fn refresh_oauth_token(
         base
     };
 
-    let bundle = if should_use_oauth_broker(kind, base, &csec)
+    let bundle = if should_use_oauth_broker(kind, base, client_id, &csec)
         && let Some(slug) = broker_provider_slug(kind)
     {
         let payload = serde_json::json!({
@@ -745,6 +878,18 @@ pub(crate) fn refresh_oauth_token(
     if bundle.expires_at.is_some() {
         account.expires_at = bundle.expires_at;
     }
+    let cache = ROTATED_TOKENS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(
+            lock_key,
+            RotatedTokenSnapshot {
+                consumed_refresh_token: refresh_tok,
+                access_token: account.token.clone(),
+                new_refresh_token: account.refresh_token.clone(),
+                expires_at: account.expires_at,
+            },
+        );
+    }
     Ok(bundle.access_token)
 }
 
@@ -760,6 +905,51 @@ pub(crate) fn check_or_refresh_token(account: &mut HostingAccount) -> Result<boo
         Ok(true)
     } else {
         Ok(false)
+    }
+}
+
+pub(crate) fn is_unauthorized_error(err: &anyhow::Error) -> bool {
+    if let Some(http_err) = err.downcast_ref::<HttpStatusError>() {
+        return http_err.status == 401;
+    }
+    let msg = err.to_string();
+    msg.contains("401 Unauthorized") || msg.contains("HTTP 401")
+}
+
+pub(crate) fn is_git_auth_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("authentication failed")
+        || lower.contains("access denied")
+        || lower.contains("invalid username or password")
+        || lower.contains("invalid username or token")
+        || lower.contains("token expired")
+        || lower.contains("could not read username")
+        || lower.contains("http 401")
+        || lower.contains("returned error: 401")
+        || lower.contains("401 unauthorized")
+}
+
+/// Verify a hosting account's API credentials, proactively refreshing an expiring OAuth2 token
+/// and retrying once with `refresh_oauth_token` when a `401 Unauthorized` response is returned
+/// while a `refresh_token` is available.
+pub(crate) fn verify_or_refresh_account(
+    account: &mut HostingAccount,
+) -> Result<(HostingVerifyResult, bool)> {
+    let mut refreshed = check_or_refresh_token(account).unwrap_or(false);
+    match verify_account_connection(account) {
+        Ok(res) => Ok((res, refreshed)),
+        Err(err) => {
+            if !refreshed
+                && is_unauthorized_error(&err)
+                && !account.refresh_token.trim().is_empty()
+                && refresh_oauth_token(account, "", "").is_ok()
+            {
+                refreshed = true;
+                let res = verify_account_connection(account)?;
+                return Ok((res, refreshed));
+            }
+            Err(err)
+        }
     }
 }
 

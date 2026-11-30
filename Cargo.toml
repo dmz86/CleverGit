@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "2.2.0"
 edition = "2024"
 authors = ["CleverGit Contributors"]
 license = "MIT"
@@ -37,6 +37,7 @@ tempfile = "3.27"
 notify = "9.0"
 pollster = "0.4"
 sys-locale = "0.3"
+log = "0.4"
 
 cg-core = { path = "crates/cg-core" }
 cg-git = { path = "crates/cg-git" }

@@ -79,12 +79,14 @@ pub fn annotate_moved_blocks(hunks: &mut [DiffHunk]) -> Vec<MovedBlock> {
         return Vec::new();
     }
 
-    let mut add_positions: HashMap<&str, Vec<usize>> = HashMap::new();
+    const MAX_CANDIDATE_OCCURRENCES: usize = 32;
+    let mut add_by_norm: HashMap<&str, Vec<usize>> = HashMap::new();
     for (idx, a) in adds.iter().enumerate() {
         if !a.norm.is_empty() {
-            add_positions.entry(a.norm.as_str()).or_default().push(idx);
+            add_by_norm.entry(a.norm.as_str()).or_default().push(idx);
         }
     }
+    add_by_norm.retain(|_, positions| positions.len() <= MAX_CANDIDATE_OCCURRENCES);
 
     let mut del_used = vec![false; dels.len()];
     let mut add_used = vec![false; adds.len()];
@@ -97,7 +99,7 @@ pub fn annotate_moved_blocks(hunks: &mut [DiffHunk]) -> Vec<MovedBlock> {
             d_idx += 1;
             continue;
         }
-        let Some(candidates) = add_positions.get(dels[d_idx].norm.as_str()) else {
+        let Some(candidates) = add_by_norm.get(dels[d_idx].norm.as_str()) else {
             d_idx += 1;
             continue;
         };
@@ -242,5 +244,42 @@ fn bottom_anchor() -> i32 {
             .count();
         assert_eq!(moved_dels, moved_adds);
         assert!(moved_dels >= 3);
+    }
+
+    #[test]
+    fn test_move_detection_skips_high_frequency_boilerplate_without_quadratic_blowup() {
+        let mut old_lines = Vec::new();
+        let mut new_lines = Vec::new();
+        old_lines.push("fn unique_moved_fn(a: i64) -> i64 {".to_string());
+        old_lines.push("    a.wrapping_mul(17) + 99".to_string());
+        old_lines.push("}".to_string());
+        for i in 0..200 {
+            old_lines.push("    let boilerplate = 0;".to_string());
+            if i == 100 {
+                old_lines.push("const ANCHOR: usize = 1;".to_string());
+            }
+        }
+        for i in 0..200 {
+            new_lines.push("    let boilerplate_v2 = 0;".to_string());
+            new_lines.push("    let boilerplate = 0;".to_string());
+            if i == 100 {
+                new_lines.push("const ANCHOR: usize = 1;".to_string());
+            }
+        }
+        new_lines.push("fn unique_moved_fn(a: i64) -> i64 {".to_string());
+        new_lines.push("    a.wrapping_mul(17) + 99".to_string());
+        new_lines.push("}".to_string());
+
+        let old_src = format!("{}\n", old_lines.join("\n"));
+        let new_src = format!("{}\n", new_lines.join("\n"));
+        let start = std::time::Instant::now();
+        let doc = FileDiffDocument::compute("src/repeated.rs", &old_src, &new_src, 3);
+        assert!(start.elapsed().as_secs() < 2);
+        assert!(
+            doc.moved_blocks
+                .iter()
+                .any(|b| b.old_start_line == 1 && b.line_count >= 2),
+            "unique moved block should still be detected despite >32 repeated boilerplate lines"
+        );
     }
 }

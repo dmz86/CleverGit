@@ -1,4 +1,5 @@
 use crate::app::CleverGitApp;
+use crate::modals::{DetachedDialogSpec, dialog_frame_colors, show_detached_dialog};
 use crate::worker::{LocalGitOp, MutationPostHint};
 use egui::{self, Align, FontFamily, FontId, Layout, RichText};
 
@@ -7,10 +8,22 @@ impl CleverGitApp {
         let tr = self.config.i18n();
         let mut open = self.modals.show_index_editor_modal;
         let dark = self.config.dark_mode;
-        egui::Window::new(tr.idx_editor_title)
-            .open(&mut open)
-            .default_size([780.0, 460.0])
-            .show(ctx, |ui| {
+        let colors = dialog_frame_colors(&self.palette);
+        show_detached_dialog(
+            ctx,
+            colors,
+            DetachedDialogSpec {
+                id: "cg_index_editor_modal",
+                title: tr.idx_editor_title,
+                default_size: [820.0, 500.0],
+                min_size: [560.0, 320.0],
+                embedded_max_size: None,
+                resizable: true,
+                show_close_x: true,
+            },
+            &mut open,
+            |vp_ctx, ui| {
+                self.render_modal_inline_error_strip(ui);
                 let path_title = self
                     .selection
                     .index_editor_path
@@ -37,7 +50,7 @@ impl CleverGitApp {
                     let staged = self.selection.index_editor_staged_buf.clone();
                     let wt = self.selection.index_editor_worktree_buf.clone();
                     self.dispatch_local_git_action(
-                        ctx,
+                        vp_ctx,
                         LocalGitOp::WriteIndexAndWorktree {
                             repo,
                             path,
@@ -105,16 +118,31 @@ impl CleverGitApp {
                             });
                     });
                 });
-            });
+            },
+        );
         self.modals.show_index_editor_modal = open;
     }
 
     pub(crate) fn render_branch_modal(&mut self, ctx: &egui::Context) {
         let tr = self.config.i18n();
-        egui::Window::new(tr.dlg_branch_title)
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
+        let mut open = self.modals.show_branch_modal;
+        let mut close_clicked = false;
+        let colors = dialog_frame_colors(&self.palette);
+        show_detached_dialog(
+            ctx,
+            colors,
+            DetachedDialogSpec {
+                id: "cg_branch_modal",
+                title: tr.dlg_branch_title,
+                default_size: [420.0, 210.0],
+                min_size: [340.0, 180.0],
+                embedded_max_size: None,
+                resizable: false,
+                show_close_x: true,
+            },
+            &mut open,
+            |vp_ctx, ui| {
+                self.render_modal_inline_error_strip(ui);
                 ui.label(tr.dlg_branch_name);
                 ui.text_edit_singleline(&mut self.modals.new_branch_name);
                 ui.horizontal(|ui| {
@@ -140,7 +168,7 @@ impl CleverGitApp {
                         let ok = format!("{} '{name}' ({start_pt})", tr.dlg_branch_title);
                         let checkout = self.modals.new_branch_checkout;
                         self.dispatch_local_git_action(
-                            ctx,
+                            vp_ctx,
                             LocalGitOp::CreateBranch {
                                 repo,
                                 name,
@@ -153,18 +181,34 @@ impl CleverGitApp {
                         );
                     }
                     if ui.button(tr.clone_btn_cancel).clicked() {
-                        self.modals.show_branch_modal = false;
+                        close_clicked = true;
                     }
                 });
-            });
+            },
+        );
+        self.modals.show_branch_modal = open && !close_clicked;
     }
 
     pub(crate) fn render_tag_modal(&mut self, ctx: &egui::Context) {
         let tr = self.config.i18n();
-        egui::Window::new(tr.dlg_tag_title)
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
+        let mut open = self.modals.show_tag_modal;
+        let mut close_clicked = false;
+        let colors = dialog_frame_colors(&self.palette);
+        show_detached_dialog(
+            ctx,
+            colors,
+            DetachedDialogSpec {
+                id: "cg_tag_modal",
+                title: tr.dlg_tag_title,
+                default_size: [420.0, 230.0],
+                min_size: [340.0, 195.0],
+                embedded_max_size: None,
+                resizable: false,
+                show_close_x: true,
+            },
+            &mut open,
+            |vp_ctx, ui| {
+                self.render_modal_inline_error_strip(ui);
                 ui.label(tr.dlg_tag_name);
                 ui.text_edit_singleline(&mut self.modals.new_tag_name);
                 ui.horizontal(|ui| {
@@ -188,7 +232,7 @@ impl CleverGitApp {
                         let ok = format!("{} '{name}' ({target})", tr.dlg_tag_title);
                         let msg = self.modals.new_tag_message.clone();
                         self.dispatch_local_git_action(
-                            ctx,
+                            vp_ctx,
                             LocalGitOp::CreateTag {
                                 repo,
                                 name,
@@ -201,19 +245,34 @@ impl CleverGitApp {
                         );
                     }
                     if ui.button(tr.clone_btn_cancel).clicked() {
-                        self.modals.show_tag_modal = false;
+                        close_clicked = true;
                     }
                 });
-            });
+            },
+        );
+        self.modals.show_tag_modal = open && !close_clicked;
     }
 
     pub(crate) fn render_reword_head_modal(&mut self, ctx: &egui::Context) {
         let tr = self.config.i18n();
-        egui::Window::new(tr.dlg_reword_title)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(420.0)
-            .show(ctx, |ui| {
+        let mut open = self.modals.show_reword_head_modal;
+        let mut close_clicked = false;
+        let colors = dialog_frame_colors(&self.palette);
+        show_detached_dialog(
+            ctx,
+            colors,
+            DetachedDialogSpec {
+                id: "cg_reword_head_modal",
+                title: tr.dlg_reword_title,
+                default_size: [460.0, 230.0],
+                min_size: [360.0, 190.0],
+                embedded_max_size: None,
+                resizable: true,
+                show_close_x: true,
+            },
+            &mut open,
+            |vp_ctx, ui| {
+                self.render_modal_inline_error_strip(ui);
                 ui.label(tr.dlg_reword_edit);
                 ui.add(
                     egui::TextEdit::multiline(&mut self.modals.reword_head_buf)
@@ -228,7 +287,7 @@ impl CleverGitApp {
                     {
                         let msg = self.modals.reword_head_buf.trim().to_string();
                         self.dispatch_local_git_action(
-                            ctx,
+                            vp_ctx,
                             LocalGitOp::JournalRewordHead { repo, message: msg },
                             tr.dlg_reword_title,
                             tr.dlg_reword_save.to_string(),
@@ -236,18 +295,34 @@ impl CleverGitApp {
                         );
                     }
                     if ui.button(tr.clone_btn_cancel).clicked() {
-                        self.modals.show_reword_head_modal = false;
+                        close_clicked = true;
                     }
                 });
-            });
+            },
+        );
+        self.modals.show_reword_head_modal = open && !close_clicked;
     }
 
     pub(crate) fn render_stash_modal(&mut self, ctx: &egui::Context) {
         let tr = self.config.i18n();
-        egui::Window::new(tr.dlg_stash_title)
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
+        let mut open = self.modals.show_stash_modal;
+        let mut close_clicked = false;
+        let colors = dialog_frame_colors(&self.palette);
+        show_detached_dialog(
+            ctx,
+            colors,
+            DetachedDialogSpec {
+                id: "cg_stash_modal",
+                title: tr.dlg_stash_title,
+                default_size: [440.0, 200.0],
+                min_size: [350.0, 170.0],
+                embedded_max_size: None,
+                resizable: false,
+                show_close_x: true,
+            },
+            &mut open,
+            |vp_ctx, ui| {
+                self.render_modal_inline_error_strip(ui);
                 ui.horizontal(|ui| {
                     ui.label(tr.dlg_stash_msg);
                     if ui
@@ -259,7 +334,7 @@ impl CleverGitApp {
                     {
                         self.parity.stash_ai_loading = true;
                         self.dispatch_parity_job(
-                            ctx,
+                            vp_ctx,
                             tr.stash_ai_summary,
                             crate::worker::parity_jobs::ParityJobOp::AiStashSummary {
                                 settings: self.ai_settings_for_gui_language(),
@@ -284,7 +359,7 @@ impl CleverGitApp {
                         let msg = self.modals.new_stash_message.trim().to_string();
                         let inc = self.modals.new_stash_untracked;
                         self.dispatch_local_git_action(
-                            ctx,
+                            vp_ctx,
                             LocalGitOp::StashSave {
                                 repo,
                                 message: msg,
@@ -296,9 +371,11 @@ impl CleverGitApp {
                         );
                     }
                     if ui.button(tr.clone_btn_cancel).clicked() {
-                        self.modals.show_stash_modal = false;
+                        close_clicked = true;
                     }
                 });
-            });
+            },
+        );
+        self.modals.show_stash_modal = open && !close_clicked;
     }
 }

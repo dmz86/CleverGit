@@ -1,5 +1,8 @@
-mod dock_layout_tests;
+pub(crate) mod dock_layout_tests;
+mod m4_layout_regression_tests;
 mod m4_workflows_tests;
+mod m5_ssh_scale_tests;
+mod m5_stacks_tests;
 mod parity_tests;
 mod remote_ops_tests;
 mod shell_layout_tests;
@@ -447,9 +450,12 @@ fn test_confirm_dialog_escape_and_remote_git_error_toast() {
     app.jobs.push_test_output(
         crate::worker::JobSlot::RemoteOp,
         JobOutput::RemoteGitCompleted {
+            repo: PathBuf::new(),
             toast: "Pull failed: authentication required".to_string(),
             is_error: true,
+            mutates_history: true,
             command_records: Vec::new(),
+            refreshed_account: None,
         },
     );
     app.poll_background_tasks(&ctx);
@@ -460,9 +466,12 @@ fn test_confirm_dialog_escape_and_remote_git_error_toast() {
     app.jobs.push_test_output(
         crate::worker::JobSlot::RemoteOp,
         JobOutput::RemoteGitCompleted {
+            repo: PathBuf::new(),
             toast: "Pull completed.".to_string(),
             is_error: false,
+            mutates_history: true,
             command_records: Vec::new(),
+            refreshed_account: None,
         },
     );
     app.poll_background_tasks(&ctx);
@@ -622,6 +631,9 @@ fn test_init_and_open_repo_advances_generation_and_clears_diff() {
             command_records: Vec::new(),
             post_hint: MutationPostHint::None,
             opened_repo: Some(new_repo),
+            undo_record: None,
+            is_undo_restore: false,
+            clear_undo_stack: false,
         },
     );
     app.poll_background_tasks(&ctx);
@@ -658,6 +670,7 @@ fn test_ai_job_error_surfaces_in_toast_and_inline_banners() {
         crate::worker::JobSlot::AiOp,
         JobOutput::AiDiffExplained {
             file_path: "src/lib.rs".into(),
+            for_hosting_pr: false,
             result: Err("invalid api key".into()),
             provider_label: "Gemini".into(),
             model: "gemini-2.5".into(),
@@ -673,6 +686,7 @@ fn test_ai_job_error_surfaces_in_toast_and_inline_banners() {
         crate::worker::JobSlot::AiOp,
         JobOutput::AiDiffExplained {
             file_path: "src/pr.rs".into(),
+            for_hosting_pr: true,
             result: Err("hosting ai error".into()),
             provider_label: "Gemini".into(),
             model: "gemini-2.5".into(),

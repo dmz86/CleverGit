@@ -90,7 +90,7 @@ impl CleverGitApp {
                     ui.separator();
                     ui.add_space(8.0);
                     match self.hosting_ui.hosting_wizard_step {
-                        1 => self.render_hosting_wizard_step1(ui, tr),
+                        1 => self.render_hosting_wizard_step1(ui, ctx, tr),
                         2 => self.render_hosting_wizard_step2(ui, ctx),
                         _ => self.render_hosting_wizard_step3(ui, ctx, tr),
                     }
@@ -98,7 +98,12 @@ impl CleverGitApp {
             });
     }
 
-    fn render_hosting_wizard_step1(&mut self, ui: &mut egui::Ui, tr: &'static I18n) {
+    fn render_hosting_wizard_step1(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        tr: &'static I18n,
+    ) {
         let accent_col = to_color32(self.palette.accent);
         let muted_col = to_color32(self.palette.text_muted);
 
@@ -184,9 +189,35 @@ impl CleverGitApp {
             tr.hosting_wiz_use_https,
         );
         ui.add_space(10.0);
-        ui.horizontal(|ui| {
+        let ok_col = to_color32(self.palette.wt_index_unmodified);
+        let hosting_busy = self.jobs.is_hosting_busy();
+        ui.horizontal_wrapped(|ui| {
             if ui.button(tr.clone_btn_cancel).clicked() {
                 self.hosting_ui.hosting_wizard_open = false;
+            }
+            if self.hosting_ui.hosting_wizard_kind.supports_oauth_sso() {
+                let kind = self.hosting_ui.hosting_wizard_kind;
+                if ui
+                    .add_enabled(
+                        !hosting_busy,
+                        egui::Button::new(
+                            RichText::new(format!("{} ({})", tr.hosting_wiz_oauth_start, kind.label()))
+                                .strong()
+                                .color(ok_col),
+                        ),
+                    )
+                    .clicked()
+                {
+                    let host = self.hosting_ui.hosting_wizard_host_url.clone();
+                    let edit_idx = self.hosting_ui.hosting_wizard_edit_idx;
+                    self.spawn_hosting_oauth_flow_for_account(ctx, edit_idx, kind, host, true);
+                }
+                if hosting_busy {
+                    ui.spinner();
+                    if ui.small_button(tr.clone_btn_cancel).clicked() {
+                        self.cancel_hosting_job();
+                    }
+                }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
@@ -214,7 +245,14 @@ impl CleverGitApp {
         let muted_col = to_color32(self.palette.text_muted);
 
         let kind = self.hosting_ui.hosting_wizard_kind;
-        let draft = HostingAccount {
+        let existing_id = self
+            .hosting_ui
+            .hosting_wizard_edit_idx
+            .and_then(|i| self.config.hosting_accounts.get(i))
+            .map(|a| a.account_id.clone())
+            .unwrap_or_default();
+        let mut draft = HostingAccount {
+            account_id: existing_id,
             kind,
             provider_name: kind.label().to_string(),
             host_url: self.hosting_ui.hosting_wizard_host_url.trim().to_string(),
@@ -226,6 +264,7 @@ impl CleverGitApp {
             last_status: self.hosting_ui.hosting_wizard_status_msg.clone(),
             use_for_git_https: self.hosting_ui.hosting_wizard_use_https,
         };
+        draft.ensure_account_id();
 
         ui.label(RichText::new(tr.hosting_wiz_step3).strong().size(12.5));
         ui.add_space(6.0);

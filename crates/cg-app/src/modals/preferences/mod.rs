@@ -4,6 +4,7 @@ pub mod hosting_accounts;
 pub mod hosting_wizard;
 pub mod hosting_wizard_oauth;
 pub mod integrations_page;
+pub mod keybindings_page;
 
 use crate::app::CleverGitApp;
 use crate::icons::{paint_chevron, paint_utility_icon, UtilityIconKind};
@@ -18,9 +19,10 @@ use egui::{
     Sense, Stroke, StrokeKind, Vec2,
 };
 
-const ALL_PAGES: [PreferencePage; 13] = [
+const ALL_PAGES: [PreferencePage; 14] = [
     PreferencePage::AppearanceLanguage,
     PreferencePage::WindowLayout,
+    PreferencePage::Keybindings,
     PreferencePage::BranchingAndStash,
     PreferencePage::CommitGraphAndRefs,
     PreferencePage::GitFlowWorkflow,
@@ -39,18 +41,40 @@ impl CleverGitApp {
         if !self.modals.show_settings_modal {
             return;
         }
+        let open_seq_id = egui::Id::new(("cg_vp_open_seq", "cg_preferences_os_window"));
+        let frame_seq = ctx
+            .data(|d| d.get_temp::<u64>(egui::Id::new("cg_modals_frame_seq")))
+            .unwrap_or(0);
         let tr = self.config.i18n();
         let title = format!("{} - CleverGit", tr.prefs_title);
         let viewport_id = egui::ViewportId::from_hash_of("clevergit_preferences_os_window");
         let builder = egui::ViewportBuilder::default()
             .with_title(title)
+            .with_app_id("clevergit")
             .with_inner_size([900.0, 580.0])
             .with_min_inner_size([720.0, 460.0]);
 
         ctx.show_viewport_immediate(viewport_id, builder, |ctx, _class| {
-            if ctx.input(|i| i.viewport().close_requested()) {
+            let close_req = ctx.input(|i| i.viewport().close_requested());
+            let esc_close = self.modals.kb_capturing_action.is_none()
+                && !ctx.memory(|m| m.any_popup_open())
+                && ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            if close_req || esc_close {
                 self.save_config_async();
                 self.modals.show_settings_modal = false;
+                self.modals.kb_capturing_action = None;
+                ctx.data_mut(|d| d.remove::<u64>(open_seq_id));
+                return;
+            }
+            let prev_seq = ctx.data(|d| d.get_temp::<u64>(open_seq_id));
+            let was_open = if frame_seq > 0 {
+                prev_seq == Some(frame_seq.wrapping_sub(1))
+            } else {
+                prev_seq.is_some()
+            };
+            ctx.data_mut(|d| d.insert_temp(open_seq_id, frame_seq));
+            if !was_open {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
             let tr = self.config.i18n();
             let tree_bg = to_color32(self.palette.bg_secondary);
@@ -132,29 +156,42 @@ impl CleverGitApp {
                     });
                 });
 
-            if apply_now {
-                self.save_config_async();
-                self.modals.status_toast = format!(
-                    "{}: {} ({})",
-                    tr.btn_apply,
-                    tr.prefs_title,
-                    self.config.language.resolve().code()
-                );
-            }
-            if save_and_close {
-                self.save_config_async();
-                self.modals.show_settings_modal = false;
-                self.modals.status_toast = format!(
-                    "{} - {} ({})",
-                    tr.prefs_save_and_close,
-                    self.config.ai.provider.label(),
-                    self.config.ai.model
-                );
-            }
-            if just_close {
-                self.modals.show_settings_modal = false;
-            }
+            self.apply_prefs_footer_actions(apply_now, save_and_close, just_close);
         });
+    }
+
+    fn apply_prefs_footer_actions(
+        &mut self,
+        apply_now: bool,
+        save_and_close: bool,
+        just_close: bool,
+    ) {
+        let tr = self.config.i18n();
+        if apply_now {
+            self.save_config_async();
+            self.modals.status_toast = format!(
+                "{}: {} ({})",
+                tr.btn_apply,
+                tr.prefs_title,
+                self.config.language.resolve().code()
+            );
+        }
+        if save_and_close {
+            self.save_config_async();
+            self.modals.show_settings_modal = false;
+            self.modals.kb_capturing_action = None;
+            self.modals.status_toast = format!(
+                "{} - {} ({})",
+                tr.prefs_save_and_close,
+                self.config.ai.provider.label(),
+                self.config.ai.model
+            );
+        }
+        if just_close {
+            self.save_config_async();
+            self.modals.show_settings_modal = false;
+            self.modals.kb_capturing_action = None;
+        }
     }
 
     fn render_prefs_bottom_bar(
@@ -185,6 +222,7 @@ impl CleverGitApp {
                     .clicked()
             {
                 self.modals.selected_pref_page = PreferencePage::AiProviderConnection;
+                self.modals.kb_capturing_action = None;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button(tr.btn_close).clicked() {
@@ -226,7 +264,8 @@ impl CleverGitApp {
                     bg_col,
                 );
                 let avail_w = (ui.available_width() - 28.0).max(100.0);
-                ui.add(
+                ui.add_enabled(
+                    self.modals.kb_capturing_action.is_none(),
                     egui::TextEdit::singleline(&mut self.modals.pref_search_query)
                         .hint_text(tr.prefs_search_hint)
                         .desired_width(avail_w),
@@ -330,6 +369,9 @@ impl CleverGitApp {
                 }
             }
             if let Some(page) = select_page {
+                if page != PreferencePage::Keybindings {
+                    self.modals.kb_capturing_action = None;
+                }
                 self.modals.selected_pref_page = page;
             }
         });
@@ -344,7 +386,8 @@ impl CleverGitApp {
         match page {
             PreferencePage::AppearanceLanguage => self.render_pref_appearance_language(ui, ctx),
             PreferencePage::WindowLayout => self.render_pref_window_layout(ui, ctx),
-            PreferencePage::BranchingAndStash => self.render_pref_branching_stash(ui),
+            PreferencePage::Keybindings => self.render_pref_keybindings_and_zoom(ui, ctx),
+            PreferencePage::BranchingAndStash => self.render_pref_branching_stash(ui, ctx),
             PreferencePage::CommitGraphAndRefs => self.render_pref_commit_graph(ui),
             PreferencePage::GitFlowWorkflow => self.render_pref_git_flow(ui, ctx),
             PreferencePage::DiffViewer => self.render_pref_diff_viewer(ui, ctx),

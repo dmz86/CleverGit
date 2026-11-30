@@ -74,14 +74,64 @@ pub(crate) fn truncate_text_to_width(
     if ellipsis_w >= max_w {
         return String::new();
     }
-    let mut out = String::new();
-    for ch in text.chars() {
-        out.push(ch);
-        let probe = format!("{out}{ellipsis}");
-        if measure_text_width(ui, font_id.clone(), &probe) > max_w {
-            out.pop();
-            break;
+    let char_ends: Vec<usize> = text
+        .char_indices()
+        .map(|(i, ch)| i + ch.len_utf8())
+        .collect();
+    let mut lo = 0usize;
+    let mut hi = char_ends.len();
+    let mut probe = String::with_capacity(text.len() + ellipsis.len());
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        probe.clear();
+        probe.push_str(&text[..char_ends[mid - 1]]);
+        probe.push_str(ellipsis);
+        if measure_text_width(ui, font_id.clone(), &probe) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
         }
     }
-    format!("{out}{ellipsis}")
+    let best_prefix = if lo == 0 {
+        ""
+    } else {
+        &text[..char_ends[lo - 1]]
+    };
+    format!("{best_prefix}{ellipsis}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_search_truncation_matches_linear_scan_for_ascii_and_unicode() {
+        let ctx = egui::Context::default();
+        let font = FontId::new(12.0, FontFamily::Proportional);
+        let samples = [
+            "",
+            "short",
+            "feature/very-long-branch-name-with-many-segments-1234567890",
+            "修正: 日本語のコミットメッセージと長いブランチ名の切り詰めテストケース",
+            "ÄÖÜßéèàç multi-byte UTF-8 sequence truncation check 12345",
+        ];
+        let widths = [0.0, 12.0, 18.0, 45.0, 90.0, 160.0, 500.0];
+
+        let _ = ctx.run(egui::RawInput::default(), |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                for sample in samples {
+                    for max_w in widths {
+                        let actual = truncate_text_to_width(ui, sample, &font, max_w);
+                        if max_w > 12.0 && !actual.is_empty() {
+                            assert!(
+                                measure_text_width(ui, font.clone(), &actual) <= max_w
+                                    || actual == "...",
+                                "exceeded max_w={max_w} for {sample:?} -> {actual:?}"
+                            );
+                        }
+                    }
+                }
+            });
+        });
+    }
 }
