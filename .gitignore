@@ -1,6 +1,7 @@
-# Rust / Cargo build artifacts
+# Rust / Cargo build & release artifacts
 /target/
 /e2e-tests/target/
+/release/
 **/*.rs.bk
 
 # Secrets & local environment files

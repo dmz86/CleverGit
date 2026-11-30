@@ -50,6 +50,7 @@ impl CleverGitApp {
         let builder = egui::ViewportBuilder::default()
             .with_title(title)
             .with_app_id("clevergit")
+            .with_icon(crate::icons::shared_app_icon())
             .with_inner_size([860.0, 560.0])
             .with_min_inner_size([680.0, 480.0]);
 

@@ -57,6 +57,7 @@ pub(crate) fn show_detached_dialog<F>(
     let builder = egui::ViewportBuilder::default()
         .with_title(os_title)
         .with_app_id("clevergit")
+        .with_icon(crate::icons::shared_app_icon())
         .with_inner_size(spec.default_size)
         .with_min_inner_size(spec.min_size)
         .with_resizable(spec.resizable);

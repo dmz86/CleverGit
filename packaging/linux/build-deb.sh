@@ -119,10 +119,35 @@ install -Dm644 "${SCRIPT_DIR}/clevergit.desktop" "${PKG_ROOT}/usr/share/applicat
 
 install -Dm644 "${REPO_ROOT}/assets/clevergit-logo.png" "${PKG_ROOT}/usr/share/icons/hicolor/512x512/apps/clevergit.png"
 install -Dm644 "${REPO_ROOT}/assets/clevergit-icon-studio.svg" "${PKG_ROOT}/usr/share/icons/hicolor/scalable/apps/clevergit.svg"
+install -Dm644 "${REPO_ROOT}/assets/clevergit-logo.png" "${PKG_ROOT}/usr/share/pixmaps/clevergit.png"
 install -Dm644 "${REPO_ROOT}/LICENSE" "${PKG_ROOT}/usr/share/doc/clevergit/copyright"
 
 mkdir -p "${PKG_ROOT}/DEBIAN"
 chmod 0755 "${PKG_ROOT}/DEBIAN"
+
+cat > "${PKG_ROOT}/DEBIAN/postinst" <<'POSTINST'
+#!/bin/sh
+set -e
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+fi
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q /usr/share/applications || true
+fi
+POSTINST
+chmod 0755 "${PKG_ROOT}/DEBIAN/postinst"
+
+cat > "${PKG_ROOT}/DEBIAN/postrm" <<'POSTRM'
+#!/bin/sh
+set -e
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+fi
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q /usr/share/applications || true
+fi
+POSTRM
+chmod 0755 "${PKG_ROOT}/DEBIAN/postrm"
 
 sed \
   -e "s|@VERSION@|${VERSION}|g" \

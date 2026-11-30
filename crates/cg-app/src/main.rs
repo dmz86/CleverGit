@@ -38,19 +38,12 @@ fn main() -> eframe::Result<()> {
     let mut startup_cfg = WorkspaceConfig::load();
     let cli_invalid_path = apply_cli_repo_arg(raw_args, &mut startup_cfg);
 
-    let icon_rgba = include_bytes!("../../../assets/clevergit-icon-64.rgba").to_vec();
-    let app_icon = std::sync::Arc::new(egui::IconData {
-        rgba: icon_rgba,
-        width: 64,
-        height: 64,
-    });
-
     let win_w = startup_cfg.layout.window_width.max(1024.0);
     let win_h = startup_cfg.layout.window_height.max(640.0);
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(APP_WINDOW_TITLE)
         .with_app_id("clevergit")
-        .with_icon(app_icon)
+        .with_icon(icons::shared_app_icon())
         .with_inner_size([win_w, win_h])
         .with_min_inner_size([1024.0, 640.0])
         .with_maximized(startup_cfg.layout.window_maximized);

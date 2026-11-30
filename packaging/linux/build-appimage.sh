@@ -122,6 +122,7 @@ install -Dm644 "${REPO_ROOT}/assets/clevergit-logo.png" "${APPDIR}/clevergit.png
 ln -sf "clevergit.png" "${APPDIR}/.DirIcon"
 install -Dm644 "${REPO_ROOT}/assets/clevergit-logo.png" "${APPDIR}/usr/share/icons/hicolor/512x512/apps/clevergit.png"
 install -Dm644 "${REPO_ROOT}/assets/clevergit-icon-studio.svg" "${APPDIR}/usr/share/icons/hicolor/scalable/apps/clevergit.svg"
+install -Dm644 "${REPO_ROOT}/assets/clevergit-logo.png" "${APPDIR}/usr/share/pixmaps/clevergit.png"
 install -Dm644 "${REPO_ROOT}/LICENSE" "${APPDIR}/usr/share/doc/clevergit/LICENSE"
 
 mkdir -p "$OUT_DIR"

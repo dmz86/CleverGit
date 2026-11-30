@@ -10,6 +10,30 @@ use crate::theme::to_color32;
 
 pub(crate) use providers::paint_hosting_provider_icon;
 
+pub(crate) fn shared_app_icon() -> std::sync::Arc<eframe::egui::IconData> {
+    static APP_ICON: std::sync::OnceLock<std::sync::Arc<eframe::egui::IconData>> =
+        std::sync::OnceLock::new();
+    APP_ICON
+        .get_or_init(|| {
+            let png_bytes = include_bytes!("../../../../assets/clevergit-logo-180.png");
+            if let Ok(img) = image::load_from_memory(png_bytes) {
+                let rgba = img.into_rgba8();
+                let (width, height) = rgba.dimensions();
+                return std::sync::Arc::new(eframe::egui::IconData {
+                    rgba: rgba.into_raw(),
+                    width,
+                    height,
+                });
+            }
+            std::sync::Arc::new(eframe::egui::IconData {
+                rgba: include_bytes!("../../../../assets/clevergit-icon-64.rgba").to_vec(),
+                width: 64,
+                height: 64,
+            })
+        })
+        .clone()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub(crate) enum RailIconKind {
