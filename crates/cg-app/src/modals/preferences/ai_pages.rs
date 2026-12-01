@@ -117,6 +117,7 @@ impl CleverGitApp {
                     ui.end_row();
                 });
         } else {
+            let is_gemini_api = self.config.ai.provider == AiProviderKind::GeminiApi;
             egui::Grid::new("pref_ai_cloud_grid")
                 .num_columns(2)
                 .spacing([14.0, 8.0])
@@ -134,6 +135,16 @@ impl CleverGitApp {
                         self.mark_config_dirty(ctx);
                     }
                     ui.end_row();
+                    if is_gemini_api {
+                        ui.label(tr.pref_ai_gemini_endpoint);
+                        if ui
+                            .text_edit_singleline(&mut self.config.ai.gemini_endpoint)
+                            .changed()
+                        {
+                            self.mark_config_dirty(ctx);
+                        }
+                        ui.end_row();
+                    }
                 });
         }
     }
@@ -148,6 +159,12 @@ impl CleverGitApp {
         ui.label(
             RichText::new(tr.pref_ai_agy_hint)
                 .size(11.5)
+                .color(muted_col),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(tr.pref_ai_agy_tos_note)
+                .size(11.0)
                 .color(muted_col),
         );
         ui.add_space(6.0);

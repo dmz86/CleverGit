@@ -100,8 +100,8 @@ Open **Preferences (`Ctrl+,`) -> Hosting & System -> GitHub / GitLab / Hosting**
 ## 7. AI Assistant & Coding Agents
 
 - Configure your AI provider in **Preferences -> Artificial Intelligence (AI)**:
-  - **Antigravity CLI (`agy`)**: Zero API key required; auto-discovers available models from your local `agy` installation.
-  - **OpenAI / Anthropic Claude / Google Gemini**: Stored securely in OS Keyring.
+  - **Antigravity CLI (`agy`)**: Runs your local official `agy` installation in sandboxed headless agentic mode directly inside your active repository (uses your existing `agy` sign-in with no API key required; subject to the official Google Antigravity Additional Terms of Service). Auto-discovers live models via `agy models`.
+  - **Google Gemini API / OpenAI / Anthropic Claude / Mistral AI**: Direct HTTPS REST inference with API keys stored securely in your OS Keyring.
   - **Ollama**: Local endpoint (default `http://localhost:11434`).
 - Use **Compose AI** in the Commit Composer, **Explain Diff with AI** in the Diff Viewer / PR Hub, **Suggest Resolution** in the Conflict Solver, or **Coding Agents (Worktrees)** (`Menu -> Local -> Coding Agents...`) to spawn isolated Git worktrees for CLI agents.
 

@@ -36,7 +36,7 @@ flowchart TD
 | **`cg-git`** | Subprocess-hardened `GitEngine`: status/snapshot loading, hunk/line patching, interactive rebase, Git-Flow/Feature-Flow, stacked branches (`stacks.rs`), continuity-verified `GitUndoRecord`, Git LFS & Gerrit (`lfs_gerrit.rs`), SSH key management (`ssh_keys.rs`), and monorepo tooling (`monorepo.rs`). |
 | **`cg-diff`** | Line and inline word-level diffing (`similar`), C-quoted unified patch generation, frequency-capped moved-block detection (`move_detect.rs`), and index-stage-preserving `ThreeWayMergeDocument`. |
 | **`cg-graph`** | 16-color topological branch/commit lane layout (`CommitGraphLayout`) with non-topological zombie-lane guards and linear inverted-index commit overlap computation (`overlap.rs`). |
-| **`cg-providers`** | Unified `HostingIntegration` across GitHub, GitLab, Bitbucket (Cloud & DC), Azure DevOps, Codeberg, and Gitea; PKCE + loopback OAuth 2.0 with single-flight rotating refresh-token deduplication; Jira REST v3 (ADF) & CI connectors; `AiAssistant` across `agy` CLI, OpenAI, Anthropic, Gemini, and Ollama. |
+| **`cg-providers`** | Unified `HostingIntegration` across GitHub, GitLab, Bitbucket (Cloud & DC), Azure DevOps, Codeberg, and Gitea; PKCE + loopback OAuth 2.0 with single-flight rotating refresh-token deduplication; Jira REST v3 (ADF) & CI connectors; `AiAssistant` across sandboxed headless `agy` CLI, Google Gemini API, OpenAI, Anthropic, Mistral, and Ollama. |
 | **`cg-app`** | Native `eframe` / `egui` desktop shell, 6 perspectives, 28 detached OS dialog viewports (`show_detached_dialog`), virtualized diff/graph/PR widgets, debounced `FsWatcher`, `AutoFetchManager`, `ConfigSaveManager`, and `JobScheduler`. |
 
 ---

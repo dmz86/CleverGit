@@ -1,3 +1,4 @@
+pub(crate) mod branch_selector;
 pub(crate) mod context_menu;
 pub(crate) mod filters;
 pub(crate) mod inspector;

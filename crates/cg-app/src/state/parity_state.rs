@@ -12,6 +12,14 @@ use cg_providers::{ExternalCiBuildStatus, JiraIssue};
 
 use crate::worker::parity_jobs::ParityJobOutput;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum LogBranchScope {
+    #[default]
+    CurrentBranch,
+    AllBranches,
+    SelectedBranches,
+}
+
 /// Cohesive runtime UI & async-cache state for CleverGit 2.1 SmartGit Parity & Beyond features.
 pub(crate) struct ParityExtensionsState {
     // Async channel for extended non-blocking operations (Clean Commits, Smart Pull, Feature Flow, LFS, Gerrit, Jira, CI, Agents, Ask-AI)
@@ -25,7 +33,9 @@ pub(crate) struct ParityExtensionsState {
     // Log Graph structured filters, branch visibility (`≡`), Overlap column, Drag & Drop, Clean Commits
     pub(crate) log_author_filter: String,
     pub(crate) log_path_filter: String,
+    pub(crate) log_branch_scope: LogBranchScope,
     pub(crate) log_visible_branches: HashSet<String>,
+    pub(crate) log_branch_menu_filter: String,
     pub(crate) log_filtered_commits: Option<Vec<CommitNode>>,
     pub(crate) log_query: crate::views::log_graph::filters::LogHistoryQueryState,
     pub(crate) log_virtual_wt_selected: bool,
@@ -159,7 +169,9 @@ impl ParityExtensionsState {
             tab_snapshots: HashMap::new(),
             log_author_filter: String::new(),
             log_path_filter: String::new(),
+            log_branch_scope: LogBranchScope::CurrentBranch,
             log_visible_branches: HashSet::new(),
+            log_branch_menu_filter: String::new(),
             log_filtered_commits: None,
             log_query: Default::default(),
             log_virtual_wt_selected: false,
@@ -250,7 +262,9 @@ impl ParityExtensionsState {
     pub(crate) fn reset_for_repo_switch(&mut self) {
         self.log_filtered_commits = None;
         self.log_query.reset_for_repo_switch();
+        self.log_branch_scope = LogBranchScope::CurrentBranch;
         self.log_visible_branches.clear();
+        self.log_branch_menu_filter.clear();
         self.log_virtual_wt_selected = false;
         self.commit_overlaps.clear();
         self.last_overlap_anchor = None;

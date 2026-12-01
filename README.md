@@ -12,7 +12,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/rust-2024%20edition-orange.svg" alt="Rust 2024" />
-  <img src="https://img.shields.io/badge/version-2.2.0-emerald.svg" alt="Version 2.2.0" />
+  <img src="https://img.shields.io/badge/version-2.3.0-emerald.svg" alt="Version 2.3.0" />
   <img src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-informational.svg" alt="Platforms" />
 </p>
 
@@ -34,7 +34,7 @@ Switch instantly via the left Activity Rail or `Alt+1` .. `Alt+6`:
 | Shortcut | Perspective | Purpose |
 | :--- | :--- | :--- |
 | `Alt+1` | **Working Tree** | File-centric dock layout: Repositories & Directory tree, Split/Unified Files table, Interactive Diff (`HEAD` / Index / Worktree), Commit Composer, and Branch Journal |
-| `Alt+2` | **Log Graph** | 16-color topological DAG commit graph, ref grouping, Pickaxe (`-S` / `-G`) code search, author/path/date filters, commit overlap detector, and Commit Inspector |
+| `Alt+2` | **Log Graph** | 16-color topological DAG commit graph focused on the current branch by default (with searchable branch switcher and `--all` multi-branch mode), ref grouping, Pickaxe (`-S` / `-G`) code search, author/path/date filters, commit overlap detector, and Commit Inspector |
 | `Alt+3` | **Standard** | Streamlined daily view combining local changes, quick staging, and recent branch commits |
 | `Alt+4` | **Conflict Solver** | Interactive 3-way merge editor (`Ours` / `Base` / `Theirs` / `Merged Result`) with per-chunk resolution, undo/redo history, AI conflict suggestions, and post-stage continuation |
 | `Alt+5` | **DeepGit Archaeology** | Line-level blame explorer and multi-hop commit origin tracer across file renames and refactorings |
@@ -51,9 +51,9 @@ Switch instantly via the left Activity Rail or `Alt+1` .. `Alt+6`:
 - **1-Click Browser OAuth 2.0 + PKCE** with automatic background token refresh on both API requests and HTTPS Git operations (`Pull`, `Push`, `Sync`, `Fetch`, `Auto-Fetch`), plus Personal Access Token (PAT) and SSH key authentication.
 - All tokens and API keys are stored in the native **OS Keyring** (Linux Secret Service / GNOME Keyring / KWallet, macOS Keychain, Windows Credential Manager) rather than plaintext config files.
 
-### Multi-Provider AI Assistant
+### Multi-Provider AI Assistant & Agentic CLI Integration
 - Compose conventional commit messages from staged diffs, refine commit drafts, summarize stashes, explain diffs/commits/PRs, suggest 3-way conflict resolutions, and run custom prompt templates (`{{diff}}`, `{{staged}}`, `{{commit}}`, `{{file}}`).
-- Supports **Antigravity CLI (`agy`)**, **OpenAI**, **Anthropic Claude**, **Google Gemini**, and local **Ollama** endpoints.
+- Supports **Antigravity CLI (`agy`)** in sandboxed headless agentic mode inside your repository (no API key required; compliant with official Google Antigravity Additional Terms of Service), **Google Gemini API**, **OpenAI**, **Anthropic Claude**, **Mistral AI**, and local **Ollama** endpoints.
 
 ### Enterprise & Monorepo Tooling
 - **Git LFS Manager**: Track/untrack `.gitattributes` patterns, inspect LFS files, lock/unlock assets, `LFS Fetch` / `LFS Pull`, and 1-click OS `git-lfs` installation via Polkit/package managers.
@@ -68,16 +68,22 @@ Switch instantly via the left Activity Rail or `Alt+1` .. `Alt+6`:
 ### Prebuilt Packages
 Download the latest release package for your platform from the [**Releases**](https://github.com/dmz86/CleverGit/releases) page:
 
-- **Debian / Ubuntu (`.deb`)**:
+- **Debian / Ubuntu LTS (`.deb` for Ubuntu `20.04`, `22.04`, `24.04`, and `26.04` LTS)**:
   ```bash
-  sudo apt install ./clevergit_2.2.0_amd64.deb
+  # Pick the .deb matching your Ubuntu LTS release (20.04, 22.04, 24.04, or 26.04)
+  sudo apt install ./clevergit_2.3.0_ubuntu24.04_amd64.deb
+  ```
+- **Universal Linux AppImage (`glibc >= 2.31`, Ubuntu `20.04+`)**:
+  ```bash
+  chmod +x CleverGit-2.3.0-x86_64.AppImage
+  ./CleverGit-2.3.0-x86_64.AppImage
   ```
 - **Linux Portable Archive (`.tar.gz`)**:
   ```bash
-  tar -xzf clevergit-v2.2.0-linux-x86_64.tar.gz
-  ./clevergit-v2.2.0-linux-x86_64/clevergit
+  tar -xzf clevergit-v2.3.0-linux-x86_64.tar.gz
+  ./clevergit-v2.3.0-linux-x86_64/clevergit
   ```
-- **Linux AppImage / macOS `.dmg` / Windows Setup**: see [`packaging/README.md`](packaging/README.md) to build native platform installers locally.
+- **Multi-LTS Matrix Builder / macOS `.dmg` / Windows Setup**: run `./scripts/build-ubuntu-lts.sh` to build and verify all 4 Ubuntu LTS packages, or see [`packaging/README.md`](packaging/README.md).
 
 ### Build from Source
 

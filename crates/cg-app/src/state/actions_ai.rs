@@ -5,9 +5,12 @@ use crate::app::CleverGitApp;
 use crate::worker::AiJobOp;
 
 impl CleverGitApp {
-    /// Clone AI settings synced to the active GUI language (or manual override when configured).
+    /// Clone AI settings synced to the active GUI language and active repository directory.
     pub(crate) fn ai_settings_for_gui_language(&self) -> cg_core::AiSettings {
-        let mut settings = self.config.ai.clone();
+        let mut settings = self
+            .config
+            .ai
+            .with_repo_workdir(self.config.active_repo_path.clone());
         settings.commit_language = self
             .config
             .ai
@@ -331,7 +334,8 @@ impl CleverGitApp {
             let cur = self.config.ai.model.trim();
             let cur_valid = !cur.is_empty()
                 && self.selection.agy_models.iter().any(|m| m.id == cur);
-            let is_compiled_fallback = cur == cg_core::AiProviderKind::GeminiAgy.default_model();
+            let is_compiled_fallback = cur == cg_core::AiProviderKind::GeminiAgy.default_model()
+                || cur == "gemini-3.8-flash-low";
             if (force_default_flash || !cur_valid || is_compiled_fallback)
                 && self.config.ai.model != flash_id
             {

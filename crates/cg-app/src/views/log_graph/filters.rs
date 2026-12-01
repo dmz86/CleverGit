@@ -6,6 +6,7 @@ use eframe::egui::{self, RichText, Sense, Vec2};
 
 use crate::app::CleverGitApp;
 use crate::icons::{UtilityIconKind, paint_utility_icon};
+use crate::state::LogBranchScope;
 use crate::theme::to_color32;
 use crate::worker::parity_jobs::ParityJobOp;
 
@@ -46,20 +47,27 @@ impl LogHistoryQueryState {
         &self,
         author: &str,
         path: &str,
+        branch_scope: LogBranchScope,
         visible_branches: &HashSet<String>,
     ) -> bool {
+        let branch_filtered = match branch_scope {
+            LogBranchScope::CurrentBranch => false,
+            LogBranchScope::AllBranches => true,
+            LogBranchScope::SelectedBranches => !visible_branches.is_empty(),
+        };
         !self.pickaxe_query.trim().is_empty()
             || !self.since_input.trim().is_empty()
             || !self.until_input.trim().is_empty()
             || !author.trim().is_empty()
             || !path.trim().is_empty()
-            || !visible_branches.is_empty()
+            || branch_filtered
     }
 
     pub(crate) fn build_query_options(
         &self,
         author: &str,
         path: &str,
+        branch_scope: LogBranchScope,
         visible_branches: &HashSet<String>,
         limit: Option<usize>,
         skip: usize,
@@ -73,8 +81,21 @@ impl LogHistoryQueryState {
                 LogPickaxeMode::Regex => (None, Some(pickaxe_trimmed.to_string())),
             }
         };
+        let rev_args = match branch_scope {
+            LogBranchScope::CurrentBranch => vec!["HEAD".to_string()],
+            LogBranchScope::AllBranches => vec!["--all".to_string()],
+            LogBranchScope::SelectedBranches => {
+                if visible_branches.is_empty() {
+                    vec!["HEAD".to_string()]
+                } else {
+                    let mut revs: Vec<String> = visible_branches.iter().cloned().collect();
+                    revs.sort();
+                    revs
+                }
+            }
+        };
         CommitQueryOptions {
-            rev_args: visible_branches.iter().cloned().collect(),
+            rev_args,
             limit,
             skip,
             author: (!author.trim().is_empty()).then(|| author.trim().to_string()),
@@ -191,6 +212,7 @@ impl CleverGitApp {
             if self.parity.log_query.has_active_server_filters(
                 &self.parity.log_author_filter,
                 &self.parity.log_path_filter,
+                self.parity.log_branch_scope,
                 &self.parity.log_visible_branches,
             ) {
                 self.apply_log_history_filters(ctx);
@@ -207,67 +229,6 @@ impl CleverGitApp {
         } else if trigger_apply {
             self.apply_log_history_filters(ctx);
         }
-    }
-
-    fn render_log_toolbar_branch_menu(
-        &mut self,
-        ui: &mut egui::Ui,
-        trigger_apply: &mut bool,
-        trigger_clear_branches: &mut bool,
-    ) {
-        let tr = self.config.i18n();
-        let br_count = self.parity.log_visible_branches.len();
-        let br_lbl = if br_count == 0 {
-            format!("{} (All)", tr.log_visible_branches)
-        } else {
-            format!("{} ({br_count})", tr.log_visible_branches)
-        };
-        ui.menu_button(br_lbl, |ui| {
-            if ui.button("Show All Branches").clicked() {
-                self.parity.log_visible_branches.clear();
-                *trigger_clear_branches = true;
-                ui.close_menu();
-            }
-            let current_target = if self.snapshot.is_detached_head {
-                Some(("HEAD", "HEAD"))
-            } else if !self.snapshot.head_branch.is_empty() {
-                Some((
-                    self.snapshot.head_branch.as_str(),
-                    self.snapshot.head_branch.as_str(),
-                ))
-            } else {
-                None
-            };
-            if let Some((label_ref, git_ref)) = current_target
-                && ui.button(format!("Current Only ({label_ref})")).clicked()
-            {
-                self.parity.log_visible_branches.clear();
-                self.parity
-                    .log_visible_branches
-                    .insert(git_ref.to_string());
-                *trigger_apply = true;
-                ui.close_menu();
-            }
-            ui.separator();
-            let local_names: Vec<String> = self
-                .snapshot
-                .branches_local
-                .iter()
-                .take(20)
-                .map(|b| b.name.clone())
-                .collect();
-            for name in local_names {
-                let mut checked = self.parity.log_visible_branches.contains(&name);
-                if ui.checkbox(&mut checked, &name).changed() {
-                    if checked {
-                        self.parity.log_visible_branches.insert(name);
-                    } else {
-                        self.parity.log_visible_branches.remove(&name);
-                    }
-                    *trigger_apply = true;
-                }
-            }
-        });
     }
 
     fn render_log_toolbar_pickaxe_date_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -329,6 +290,7 @@ impl CleverGitApp {
                 || self.parity.log_query.has_active_server_filters(
                     &self.parity.log_author_filter,
                     &self.parity.log_path_filter,
+                    self.parity.log_branch_scope,
                     &self.parity.log_visible_branches,
                 );
             if any_active && ui.small_button(tr.log_clear).clicked() {
@@ -354,6 +316,7 @@ impl CleverGitApp {
         if !self.parity.log_query.has_active_server_filters(
             &self.parity.log_author_filter,
             &self.parity.log_path_filter,
+            self.parity.log_branch_scope,
             &self.parity.log_visible_branches,
         ) {
             self.parity.log_filtered_commits = None;
@@ -372,6 +335,7 @@ impl CleverGitApp {
         let opts = self.parity.log_query.build_query_options(
             &self.parity.log_author_filter,
             &self.parity.log_path_filter,
+            self.parity.log_branch_scope,
             &self.parity.log_visible_branches,
             Some(300),
             0,
@@ -398,7 +362,9 @@ impl CleverGitApp {
     pub(crate) fn clear_log_history_filters(&mut self) {
         self.parity.log_author_filter.clear();
         self.parity.log_path_filter.clear();
+        self.parity.log_branch_scope = LogBranchScope::CurrentBranch;
         self.parity.log_visible_branches.clear();
+        self.parity.log_branch_menu_filter.clear();
         self.parity.log_filtered_commits = None;
         self.parity.log_query.pickaxe_query.clear();
         self.parity.log_query.since_input.clear();
@@ -430,12 +396,14 @@ impl CleverGitApp {
             self.parity.log_query.build_query_options(
                 &self.parity.log_author_filter,
                 &self.parity.log_path_filter,
+                self.parity.log_branch_scope,
                 &self.parity.log_visible_branches,
                 limit,
                 skip,
             )
         } else {
             CommitQueryOptions {
+                rev_args: vec!["HEAD".to_string()],
                 limit,
                 skip,
                 ..Default::default()
@@ -547,7 +515,14 @@ mod tests {
         let mut branches = HashSet::new();
         branches.insert("main".to_string());
 
-        let lit = st.build_query_options(" Alice ", " src/lib.rs ", &branches, Some(300), 0);
+        let lit = st.build_query_options(
+            " Alice ",
+            " src/lib.rs ",
+            LogBranchScope::SelectedBranches,
+            &branches,
+            Some(300),
+            0,
+        );
         assert_eq!(lit.pickaxe_literal.as_deref(), Some("MAGIC_TOKEN"));
         assert_eq!(lit.pickaxe_regex, None);
         assert_eq!(lit.since.as_deref(), Some("2025-01-01"));
@@ -559,25 +534,44 @@ mod tests {
         assert_eq!(lit.skip, 0);
 
         st.pickaxe_mode = LogPickaxeMode::Regex;
-        let rx = st.build_query_options("", "", &HashSet::new(), None, 300);
+        let rx = st.build_query_options(
+            "",
+            "",
+            LogBranchScope::CurrentBranch,
+            &HashSet::new(),
+            None,
+            300,
+        );
         assert_eq!(rx.pickaxe_literal, None);
         assert_eq!(rx.pickaxe_regex.as_deref(), Some("MAGIC_TOKEN"));
+        assert_eq!(rx.rev_args, vec!["HEAD".to_string()]);
         assert_eq!(rx.limit, None);
         assert_eq!(rx.skip, 300);
+
+        let all_q = st.build_query_options(
+            "",
+            "",
+            LogBranchScope::AllBranches,
+            &HashSet::new(),
+            Some(100),
+            0,
+        );
+        assert_eq!(all_q.rev_args, vec!["--all".to_string()]);
     }
 
     #[test]
     fn has_active_server_filters_and_reset_work() {
         let mut st = LogHistoryQueryState::default();
         let empty = HashSet::new();
-        assert!(!st.has_active_server_filters("", "", &empty));
+        assert!(!st.has_active_server_filters("", "", LogBranchScope::CurrentBranch, &empty));
+        assert!(st.has_active_server_filters("", "", LogBranchScope::AllBranches, &empty));
 
         st.since_input = "2025-01-01".to_string();
-        assert!(st.has_active_server_filters("", "", &empty));
+        assert!(st.has_active_server_filters("", "", LogBranchScope::CurrentBranch, &empty));
 
         st.since_input.clear();
         st.pickaxe_query = "needle".to_string();
-        assert!(st.has_active_server_filters("", "", &empty));
+        assert!(st.has_active_server_filters("", "", LogBranchScope::CurrentBranch, &empty));
 
         st.query_error = Some("bad regex".to_string());
         st.repo_total_commits = Some(650);
@@ -657,89 +651,5 @@ mod tests {
         assert_eq!(filtered[0].subject, "fresh");
         assert!(app.parity.log_query.filtered_layout.is_some());
         assert!(!app.parity.log_query.loading_more);
-    }
-
-    #[test]
-    fn detached_head_branch_menu_never_inserts_detached_sentinel() {
-        let mut app = CleverGitApp::new_for_test(cg_core::WorkspaceConfig::default());
-        app.snapshot.is_detached_head = true;
-        app.snapshot.head_branch = "(detached)".to_string();
-        let ctx = egui::Context::default();
-        let mut trigger_apply = false;
-        let mut trigger_clear = false;
-        let out = ctx.run(Default::default(), |c| {
-            egui::CentralPanel::default().show(c, |ui| {
-                app.render_log_toolbar_branch_menu(ui, &mut trigger_apply, &mut trigger_clear);
-            });
-        });
-        assert!(!app.parity.log_visible_branches.contains("(detached)"));
-        assert!(!trigger_apply && !trigger_clear);
-
-        // Open the branch filter menu and click "Current Only (HEAD)"
-        let mut btn_center = None;
-        let expected_lbl = format!("{} (All)", app.config.i18n().log_visible_branches);
-        for cs in &out.shapes {
-            if let egui::epaint::Shape::Text(ts) = &cs.shape
-                && ts.galley.text() == expected_lbl
-            {
-                btn_center = Some(ts.pos + ts.galley.rect.center().to_vec2());
-            }
-        }
-        let btn_pos = btn_center.expect("branch menu button must be rendered");
-        let click_in = |p: egui::Pos2, pressed: bool| egui::RawInput {
-            events: vec![
-                egui::Event::PointerMoved(p),
-                egui::Event::PointerButton {
-                    pos: p,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
-            ..Default::default()
-        };
-        let _ = ctx.run(click_in(btn_pos, true), |c| {
-            egui::CentralPanel::default().show(c, |ui| {
-                app.render_log_toolbar_branch_menu(ui, &mut trigger_apply, &mut trigger_clear);
-            });
-        });
-        let _ = ctx.run(click_in(btn_pos, false), |c| {
-            egui::CentralPanel::default().show(c, |ui| {
-                app.render_log_toolbar_branch_menu(ui, &mut trigger_apply, &mut trigger_clear);
-            });
-        });
-        let menu_out = ctx.run(Default::default(), |c| {
-            egui::CentralPanel::default().show(c, |ui| {
-                app.render_log_toolbar_branch_menu(ui, &mut trigger_apply, &mut trigger_clear);
-            });
-        });
-        let mut item_center = None;
-        let mut saw_detached = false;
-        for cs in &menu_out.shapes {
-            if let egui::epaint::Shape::Text(ts) = &cs.shape {
-                let txt = ts.galley.text();
-                if txt.contains("(detached)") {
-                    saw_detached = true;
-                }
-                if txt == "Current Only (HEAD)" {
-                    item_center = Some(ts.pos + ts.galley.rect.center().to_vec2());
-                }
-            }
-        }
-        assert!(!saw_detached, "menu must never render (detached)");
-        let item_pos = item_center.expect("Current Only (HEAD) button must be rendered");
-        let _ = ctx.run(click_in(item_pos, true), |c| {
-            egui::CentralPanel::default().show(c, |ui| {
-                app.render_log_toolbar_branch_menu(ui, &mut trigger_apply, &mut trigger_clear);
-            });
-        });
-        let _ = ctx.run(click_in(item_pos, false), |c| {
-            egui::CentralPanel::default().show(c, |ui| {
-                app.render_log_toolbar_branch_menu(ui, &mut trigger_apply, &mut trigger_clear);
-            });
-        });
-        assert!(trigger_apply);
-        assert!(app.parity.log_visible_branches.contains("HEAD"));
-        assert!(!app.parity.log_visible_branches.contains("(detached)"));
     }
 }

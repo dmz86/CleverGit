@@ -171,9 +171,25 @@ impl GitEngine {
             bail!("Agent worktree does not exist: {}", worktree_path.display());
         }
 
+        let resolved_prog = if prog == "agy"
+            && let Ok(home) = std::env::var("HOME")
+        {
+            let candidate = PathBuf::from(format!("{home}/.local/bin/agy"));
+            if candidate.exists() {
+                candidate.to_string_lossy().to_string()
+            } else {
+                prog.to_string()
+            }
+        } else {
+            prog.to_string()
+        };
         let lower = prog.to_ascii_lowercase();
-        let mut cmd = Command::new(prog);
+        let mut cmd = Command::new(&resolved_prog);
         cmd.current_dir(worktree_path).stdin(Stdio::null());
+        if let Ok(home) = std::env::var("HOME") {
+            let cur_path = std::env::var("PATH").unwrap_or_default();
+            cmd.env("PATH", format!("{home}/.local/bin:{cur_path}"));
+        }
         if lower.ends_with("claude") || lower.ends_with("claude.exe") {
             cmd.args(["-p", "--", prompt]);
         } else if lower.ends_with("codex") || lower.ends_with("codex.exe") {

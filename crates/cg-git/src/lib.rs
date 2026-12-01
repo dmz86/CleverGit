@@ -1511,20 +1511,22 @@ impl GitEngine {
             }
         }
 
-        // 3. Parse Commit Log (`git log --all --topo-order --decorate=full`)
+        // 3. Parse Commit Log (`git log HEAD --topo-order --decorate=full` — current branch by default)
         let max_arg = format!("-n{}", max_commits.max(50));
         let format_arg = "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%ar%x1f%D%x1fN%x1f%s";
-        if let Ok(log_out) = self.run_git(
-            repo,
-            &[
-                "log",
-                "--all",
-                "--topo-order",
-                "--decorate=full",
-                &max_arg,
-                format_arg,
-            ],
-        ) {
+        if !snap.head_oid.is_empty()
+            && let Ok(log_out) = self.run_git(
+                repo,
+                &[
+                    "log",
+                    "HEAD",
+                    "--topo-order",
+                    "--decorate=full",
+                    &max_arg,
+                    format_arg,
+                ],
+            )
+        {
             for line in log_out.lines() {
                 if let Some(node) =
                     Self::parse_commit_log_line(line, &snap.head_oid, &unpushed_oids)
@@ -5119,5 +5121,41 @@ pub(crate) mod tests {
             last_log.stdout_preview.contains("[REDACTED]"),
             "command_log preview must still redact credentials"
         );
+    }
+
+    #[test]
+    fn test_load_snapshot_defaults_to_head_while_query_all_returns_all_branches() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let repo = dir.path();
+        let mut engine = init_temp_git_repo(repo);
+
+        engine
+            .run_git(repo, &["checkout", "-b", "feature"])
+            .expect("checkout -b feature");
+        fs::write(repo.join("feature.txt"), "side branch\n").expect("write feature.txt");
+        engine.stage_file(repo, "feature.txt").expect("stage feature.txt");
+        engine
+            .commit(repo, "feat: side branch commit", false, false, false)
+            .expect("commit on feature");
+
+        engine
+            .run_git(repo, &["checkout", "main"])
+            .expect("checkout main");
+
+        let snap = engine.load_snapshot(repo, 50).expect("load_snapshot on main");
+        assert_eq!(snap.head_branch, "main");
+        assert_eq!(snap.commits.len(), 1);
+        assert_eq!(snap.commits[0].subject, "initial");
+
+        let all_commits = engine
+            .load_commits_with_query(
+                repo,
+                &CommitQueryOptions {
+                    rev_args: vec!["--all".into()],
+                    ..Default::default()
+                },
+            )
+            .expect("load_commits_with_query --all");
+        assert_eq!(all_commits.len(), 2);
     }
 }

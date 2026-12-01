@@ -30,7 +30,7 @@ pub(crate) use conflict_state::ConflictSolverState;
 pub(crate) use git_workflow_state::*;
 pub(crate) use hosting_state::*;
 pub(crate) use layout_state::*;
-pub(crate) use parity_state::ParityExtensionsState;
+pub(crate) use parity_state::{LogBranchScope, ParityExtensionsState};
 pub(crate) use pref_page::PreferencePage;
 pub(crate) use undo_stack::GitUndoStack;
 

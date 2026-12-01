@@ -975,8 +975,17 @@ impl AiAssistant {
             LlmOutputMode::ConflictCode,
             cancel,
         )?;
-        let cleaned: Vec<&str> = resp
-            .lines()
+        let joined = Self::strip_conflict_marker_lines(&resp);
+        if joined.trim().is_empty() {
+            return Err(AiError::EmptyResponse {
+                provider: settings.provider,
+            });
+        }
+        Ok(joined)
+    }
+
+    fn strip_conflict_marker_lines(raw: &str) -> String {
+        raw.lines()
             .filter(|l| {
                 let t = l.trim();
                 !t.starts_with("<<<<<<<")
@@ -984,14 +993,8 @@ impl AiAssistant {
                     && !t.starts_with(">>>>>>>")
                     && !t.starts_with("|||||||")
             })
-            .collect();
-        let joined = cleaned.join("\n");
-        if joined.trim().is_empty() {
-            return Err(AiError::EmptyResponse {
-                provider: settings.provider,
-            });
-        }
-        Ok(joined)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     pub fn resolve_all_conflicts_in_document(
@@ -1009,8 +1012,23 @@ impl AiAssistant {
         custom_hint: Option<&str>,
         cancel: &AtomicBool,
     ) -> std::result::Result<(ThreeWayMergeDocument, usize), AiError> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AiError::Cancelled);
+        }
         let mut updated = doc.clone();
         let force_all = doc.unresolved_conflicts() == 0;
+
+        if settings.provider == AiProviderKind::GeminiAgy {
+            return Self::resolve_all_conflicts_via_agy_single_pass(
+                settings,
+                &mut updated,
+                force_all,
+                custom_hint,
+                cancel,
+            )
+            .map(|count| (updated, count));
+        }
+
         let mut resolved_count = 0usize;
         for seg in &mut updated.segments {
             if cancel.load(Ordering::Relaxed) {
@@ -1031,6 +1049,165 @@ impl AiAssistant {
             }
         }
         Ok((updated, resolved_count))
+    }
+
+    fn resolve_all_conflicts_via_agy_single_pass(
+        settings: &AiSettings,
+        doc: &mut ThreeWayMergeDocument,
+        force_all: bool,
+        custom_hint: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> std::result::Result<usize, AiError> {
+        const CONFLICT_RESOLUTIONS_JSON_SCHEMA: &str = r#"{"type":"object","properties":{"resolutions":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"},"resolved_text":{"type":"string"}},"required":["id","resolved_text"]}}},"required":["resolutions"]}"#;
+
+        #[derive(Deserialize)]
+        struct ConflictResolutionItem {
+            id: usize,
+            resolved_text: String,
+        }
+        #[derive(Deserialize)]
+        struct ConflictResolutionsEnvelope {
+            resolutions: Vec<ConflictResolutionItem>,
+        }
+
+        let target_ids: Vec<usize> = doc
+            .segments
+            .iter()
+            .filter_map(|seg| match seg {
+                MergeSegment::Conflict(region) if force_all || !region.is_resolved() => {
+                    Some(region.id)
+                }
+                _ => None,
+            })
+            .collect();
+        if target_ids.is_empty() {
+            return Ok(0);
+        }
+
+        let base_sys = if settings.conflict_prompt.trim().is_empty() {
+            cg_core::default_conflict_prompt()
+        } else {
+            settings.conflict_prompt.trim().to_string()
+        };
+        let mut sys_prompt = if let Some(hint) = custom_hint.filter(|h| !h.trim().is_empty()) {
+            format!("{base_sys}\nAdditional user instruction: {}", hint.trim())
+        } else {
+            base_sys
+        };
+        sys_prompt.push_str(
+            "\nResolve ALL listed conflict blocks coherently across the file and return structured JSON matching the schema (`{\"resolutions\":[{\"id\":...,\"resolved_text\":\"...\"}]}`).",
+        );
+
+        let mut payload = format!(
+            "File: {}\nTarget conflict IDs: {:?}\n\n",
+            doc.file_path, target_ids
+        );
+        for seg in &doc.segments {
+            match seg {
+                MergeSegment::Clean(lines) => {
+                    if lines.is_empty() {
+                        continue;
+                    }
+                    payload.push_str("--- CONTEXT ---\n");
+                    if lines.len() <= 24 {
+                        payload.push_str(&lines.join("\n"));
+                    } else {
+                        payload.push_str(&lines[..10].join("\n"));
+                        payload.push_str(&format!(
+                            "\n... [{} unchanged lines omitted] ...\n",
+                            lines.len() - 20
+                        ));
+                        payload.push_str(&lines[lines.len() - 10..].join("\n"));
+                    }
+                    payload.push('\n');
+                    if payload.len() > 24_000 {
+                        payload = truncate_utf8_safe(&payload, 24_000).to_string();
+                        payload.push_str("\n... [context truncated]\n");
+                    }
+                }
+                MergeSegment::Conflict(region) => {
+                    if force_all || !region.is_resolved() {
+                        payload.push_str(&format!(
+                            "\n=== CONFLICT id={} ===\n--- BASE (Common Ancestor) ---\n{}\n--- OURS ({}) ---\n{}\n--- THEIRS ({}) ---\n{}\n=== END CONFLICT id={} ===\n",
+                            region.id,
+                            region.base_lines.join("\n"),
+                            region.ours_label,
+                            region.ours_lines.join("\n"),
+                            region.theirs_label,
+                            region.theirs_lines.join("\n"),
+                            region.id
+                        ));
+                    } else {
+                        let resolved = region.resolved_lines();
+                        if !resolved.is_empty() {
+                            payload.push_str("--- RESOLVED CONTEXT ---\n");
+                            payload.push_str(&resolved.join("\n"));
+                            payload.push('\n');
+                        }
+                    }
+                }
+            }
+        }
+
+        let resp = Self::call_agy_cli(
+            settings,
+            &sys_prompt,
+            &payload,
+            LlmOutputMode::UnwrapFences,
+            Some(CONFLICT_RESOLUTIONS_JSON_SCHEMA),
+            cancel,
+        )?;
+
+        if let Ok(envelope) = serde_json::from_str::<ConflictResolutionsEnvelope>(&resp) {
+            let mut by_id = std::collections::HashMap::with_capacity(envelope.resolutions.len());
+            for item in envelope.resolutions {
+                let unfenced = Self::unwrap_conflict_code_fence(&item.resolved_text);
+                let cleaned = Self::strip_conflict_marker_lines(&unfenced);
+                by_id.insert(item.id, cleaned);
+            }
+            let mut resolved_count = 0usize;
+            for seg in &mut doc.segments {
+                if let MergeSegment::Conflict(region) = seg
+                    && (force_all || !region.is_resolved())
+                    && let Some(cleaned) = by_id.get(&region.id)
+                {
+                    region.choice = ConflictChoice::Custom(cleaned.clone());
+                    resolved_count += 1;
+                }
+            }
+            if resolved_count == 0 {
+                return Err(AiError::ParseResponse {
+                    provider: AiProviderKind::GeminiAgy,
+                    detail: "Structured resolutions did not match any target conflict IDs"
+                        .to_string(),
+                });
+            }
+            return Ok(resolved_count);
+        }
+
+        if target_ids.len() == 1 {
+            let unfenced = Self::unwrap_conflict_code_fence(&resp);
+            let cleaned = Self::strip_conflict_marker_lines(&unfenced);
+            if cleaned.trim().is_empty() {
+                return Err(AiError::EmptyResponse {
+                    provider: AiProviderKind::GeminiAgy,
+                });
+            }
+            for seg in &mut doc.segments {
+                if let MergeSegment::Conflict(region) = seg
+                    && (force_all || !region.is_resolved())
+                {
+                    region.choice = ConflictChoice::Custom(cleaned);
+                    return Ok(1);
+                }
+            }
+        }
+
+        Err(AiError::ParseResponse {
+            provider: AiProviderKind::GeminiAgy,
+            detail: "Expected JSON `{\"resolutions\":[{\"id\":...,\"resolved_text\":\"...\"}]}` from Antigravity CLI"
+                .to_string(),
+        })
     }
 
     pub fn suggest_stash_name(files: &[FileStatusEntry]) -> String {
@@ -1148,6 +1325,7 @@ impl AiAssistant {
         let label = entry.label.to_ascii_lowercase();
         let is_gemini = id.contains("gemini") || label.contains("gemini");
         let is_flash = id.contains("flash") || label.contains("flash");
+        let is_hydrogen = id.contains("hydrogen") || label.contains("hydrogen");
         let is_low = id.ends_with("-low") || label.contains("(low)");
         let is_high = id.ends_with("-high")
             || id.ends_with("-xhigh")
@@ -1169,10 +1347,18 @@ impl AiAssistant {
             } else {
                 5
             }
+        } else if is_gemini && is_hydrogen {
+            if is_low {
+                6
+            } else if !is_high {
+                7
+            } else {
+                8
+            }
         } else if is_gemini {
-            6
+            9
         } else {
-            7
+            10
         }
     }
 
@@ -1503,6 +1689,11 @@ impl AiAssistant {
         body: &serde_json::Value,
         cancel: &AtomicBool,
     ) -> std::result::Result<serde_json::Value, AiError> {
+        if http::parse_http_origin(url).is_none() {
+            return Err(AiError::InvalidInput {
+                message: format!("Invalid HTTP(S) endpoint URL for {}", provider.label()),
+            });
+        }
         let timeout_secs = settings.effective_timeout_secs();
         let max_attempts = (settings.max_retries as usize).saturating_add(1);
         let api_key = settings.api_key.trim();
@@ -1581,6 +1772,26 @@ impl AiAssistant {
         system: &str,
         user: &str,
         mode: LlmOutputMode,
+        json_schema: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> std::result::Result<AiOutput, AiError> {
+        match Self::call_agy_cli_inner(settings, system, user, mode, json_schema, true, cancel) {
+            Err(AiError::CliExit { ref stderr, .. })
+                if stderr.contains("is not recognized as a known model") =>
+            {
+                Self::call_agy_cli_inner(settings, system, user, mode, json_schema, false, cancel)
+            }
+            other => other,
+        }
+    }
+
+    fn call_agy_cli_inner(
+        settings: &AiSettings,
+        system: &str,
+        user: &str,
+        mode: LlmOutputMode,
+        json_schema: Option<&str>,
+        include_model_flag: bool,
         cancel: &AtomicBool,
     ) -> std::result::Result<AiOutput, AiError> {
         if cancel.load(Ordering::Relaxed) {
@@ -1595,10 +1806,10 @@ impl AiAssistant {
         let timeout_secs = settings.effective_timeout_secs();
         let full_prompt = match mode {
             LlmOutputMode::Prose => format!(
-                "Do NOT use or call any tools. Answer directly based ONLY on the text provided below.\n{system}\n\n{user}"
+                "{system}\n\nYou may inspect repository files in read-only mode if additional context around the provided Git changes is helpful.\n\n{user}"
             ),
             LlmOutputMode::UnwrapFences | LlmOutputMode::ConflictCode => format!(
-                "Do NOT use or call any tools. Answer directly based ONLY on the text provided below.\n{system}\nOutput ONLY the requested text without markdown code blocks or extra commentary.\n\n{user}"
+                "{system}\nOutput ONLY the final requested text without extra commentary.\n\n{user}"
             ),
         };
 
@@ -1609,22 +1820,33 @@ impl AiAssistant {
         .to_string()
             + "\n";
 
+        let workdir = settings
+            .repo_workdir
+            .as_deref()
+            .filter(|p| p.is_dir())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
+
         let mut cmd = Command::new(&bin);
-        cmd.current_dir(std::env::temp_dir())
+        cmd.current_dir(workdir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .args([
-                "--model",
-                model,
-                "--disable-slash-commands",
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-                "--print-timeout",
-                &format!("{timeout_secs}s"),
-            ]);
+            .arg("--sandbox");
+        if include_model_flag {
+            cmd.args(["--model", model]);
+        }
+        if let Some(schema) = json_schema {
+            cmd.args(["--json-schema", schema]);
+        }
+        cmd.args([
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--print-timeout",
+            &format!("{timeout_secs}s"),
+        ]);
         if let Ok(home) = std::env::var("HOME") {
             let cur_path = std::env::var("PATH").unwrap_or_default();
             cmd.env("PATH", format!("{home}/.local/bin:{cur_path}"));
@@ -1697,7 +1919,18 @@ impl AiAssistant {
             .unwrap_or_default();
 
         if !status.success() {
-            let stderr = String::from_utf8_lossy(&stderr_buf).trim().to_string();
+            let stderr_raw = String::from_utf8_lossy(&stderr_buf).trim().to_string();
+            let stdout_raw = String::from_utf8_lossy(&stdout_buf);
+            if stderr_raw.is_empty()
+                && let Err(stream_err) = Self::parse_agy_stream_json_or_plain(&stdout_raw, &bin)
+            {
+                return Err(stream_err);
+            }
+            let stderr = if stderr_raw.is_empty() {
+                stdout_raw.trim().to_string()
+            } else {
+                stderr_raw
+            };
             return Err(AiError::CliExit {
                 binary: bin,
                 status: status.to_string(),
@@ -1715,8 +1948,9 @@ impl AiAssistant {
         Ok(cleaned)
     }
 
-    /// Parse `agy --output-format stream-json` NDJSON lines, extracting `result.response` (or
-    /// surfacing `result.error`), while preserving plain-text fallback for mock/legacy CLI wrappers.
+    /// Parse `agy --output-format stream-json` NDJSON lines, extracting `result.structured_output`
+    /// or `result.response` (or surfacing `result.error`), while preserving plain-text fallback
+    /// for mock/legacy CLI wrappers.
     fn parse_agy_stream_json_or_plain(
         stdout: &str,
         bin: &str,
@@ -1751,6 +1985,17 @@ impl AiAssistant {
                         stderr: err_msg,
                     });
                 }
+                if let Some(structured) = res.get("structured_output")
+                    && !structured.is_null()
+                {
+                    if let Some(s) = structured.as_str() {
+                        if !s.trim().is_empty() {
+                            return Ok(s.to_string());
+                        }
+                    } else {
+                        return Ok(structured.to_string());
+                    }
+                }
                 if let Some(resp) = res.get("response").and_then(|v| v.as_str())
                     && !resp.trim().is_empty()
                 {
@@ -1781,7 +2026,53 @@ impl AiAssistant {
             return Err(AiError::Cancelled);
         }
         match settings.provider {
-            AiProviderKind::GeminiAgy => Self::call_agy_cli(settings, system, user, mode, cancel),
+            AiProviderKind::GeminiAgy => {
+                Self::call_agy_cli(settings, system, user, mode, None, cancel)
+            }
+            AiProviderKind::GeminiApi => {
+                let api_key = settings.api_key.trim();
+                if api_key.is_empty() {
+                    return Err(AiError::MissingApiKey {
+                        provider: AiProviderKind::GeminiApi,
+                    });
+                }
+                let url = settings.effective_chat_url();
+                let body = serde_json::json!({
+                    "system_instruction": { "parts": [{ "text": system }] },
+                    "contents": [{ "role": "user", "parts": [{ "text": user }] }]
+                });
+                let resp = Self::send_json_with_retry(
+                    AiProviderKind::GeminiApi,
+                    settings,
+                    &url,
+                    &[("x-goog-api-key", api_key)],
+                    &body,
+                    cancel,
+                )?;
+                let parts = resp
+                    .get("candidates")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c| c.get("content"))
+                    .and_then(|c| c.get("parts"))
+                    .and_then(|p| p.as_array())
+                    .ok_or_else(|| AiError::ParseResponse {
+                        provider: AiProviderKind::GeminiApi,
+                        detail: "Missing candidates[0].content.parts array".to_string(),
+                    })?;
+                let joined_text = parts
+                    .iter()
+                    .filter(|p| !p.get("thought").and_then(|t| t.as_bool()).unwrap_or(false))
+                    .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let cleaned = Self::format_llm_output(&joined_text, mode);
+                if cleaned.trim().is_empty() {
+                    return Err(AiError::EmptyResponse {
+                        provider: AiProviderKind::GeminiApi,
+                    });
+                }
+                Ok(cleaned)
+            }
             AiProviderKind::Ollama => {
                 let model = if settings.model.trim().is_empty() {
                     AiProviderKind::Ollama.default_model()

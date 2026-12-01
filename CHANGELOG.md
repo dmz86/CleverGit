@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [2.3.0] — 2026-12-01
+
+### Added & Changed
+- **Sandboxed Agentic Antigravity CLI (`agy`) & Native Google Gemini API**:
+  - Upgraded `Antigravity CLI (agy)` (`AiProviderKind::GeminiAgy`) to run the unmodified official `agy` harness in sandboxed headless agentic mode (`--sandbox`) inside the active Git repository (no API key required; fully aligned with the official *Google Antigravity Additional Terms of Service*).
+  - Replaced external per-chunk conflict loops on `agy` with a single whole-file structured `--json-schema` agentic invocation (`result.structured_output`), plus automatic fallback when legacy configured model IDs are retired upstream.
+  - Added first-class **`Google Gemini API`** (`AiProviderKind::GeminiApi`) REST support (`generativelanguage.googleapis.com/v1beta` via `x-goog-api-key`) and scoped startup `agy models` discovery strictly to when `Antigravity CLI (agy)` is selected.
+- **Current-Branch Default Commit Tree & Searchable Branch Switcher**:
+  - `Log Graph` and `Journal` now display the **current branch (`HEAD`)** commit history by default instead of mixing all branches (`--all`).
+  - Replaced the 20-branch menu cap in `Log Graph` with a searchable branch switcher supporting 1-click switching to any local or remote branch without checkout, multi-branch DAG comparison, and explicit **All Branches (`--all`)** mode.
+- **Multi-Release Packaging for the Last 4 Ubuntu LTS Releases**:
+  - Added `scripts/build-ubuntu-lts.sh` producing and container-verifying dedicated `.deb` packages for **Ubuntu 20.04 LTS (*Focal*)**, **Ubuntu 22.04 LTS (*Jammy*)**, **Ubuntu 24.04 LTS (*Noble*)**, and **Ubuntu 26.04 LTS (*Resolute*)**, alongside universal `glibc 2.31` `AppImage`, standalone binary, and portable `.tar.gz` artifacts.
+
+---
+
 ## [2.2.0] — 2026-11-30
 
 ### First Official Release — *Obsidian Studio*

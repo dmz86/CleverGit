@@ -801,11 +801,12 @@ impl Default for GitFlowConfig {
     }
 }
 
-/// Supported AI Providers matching SmartGit 26.1 plus Google Gemini via Antigravity CLI (`agy`).
+/// Supported AI Providers matching SmartGit 26.1 plus Google Gemini via Antigravity CLI (`agy`) and Google Gemini API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum AiProviderKind {
     #[default]
     GeminiAgy,
+    GeminiApi,
     OpenAi,
     Anthropic,
     Mistral,
@@ -816,6 +817,7 @@ impl AiProviderKind {
     pub fn all() -> &'static [AiProviderKind] {
         &[
             Self::GeminiAgy,
+            Self::GeminiApi,
             Self::OpenAi,
             Self::Anthropic,
             Self::Mistral,
@@ -825,7 +827,8 @@ impl AiProviderKind {
 
     pub fn label(&self) -> &'static str {
         match self {
-            Self::GeminiAgy => "Gemini (via agy)",
+            Self::GeminiAgy => "Antigravity CLI (agy)",
+            Self::GeminiApi => "Google Gemini API",
             Self::OpenAi => "OpenAI",
             Self::Anthropic => "Anthropic Claude",
             Self::Mistral => "Mistral AI",
@@ -835,7 +838,8 @@ impl AiProviderKind {
 
     pub fn default_model(&self) -> &'static str {
         match self {
-            Self::GeminiAgy => "gemini-3.8-flash-low",
+            Self::GeminiAgy => "gemini-4-hydrogen-low",
+            Self::GeminiApi => "gemini-2.5-flash",
             Self::OpenAi => "gpt-5.4-mini",
             Self::Anthropic => "claude-sonnet-4-6",
             Self::Mistral => "mistral-small-latest",
@@ -845,9 +849,9 @@ impl AiProviderKind {
 
     pub fn gemini_agy_presets() -> &'static [(&'static str, &'static str)] {
         &[
-            ("gemini-3.8-flash-low", "Gemini 3.8 Flash (Low / Fast)"),
-            ("gemini-3.8-flash-medium", "Gemini 3.8 Flash (Medium)"),
-            ("gemini-3.8-flash-high", "Gemini 3.8 Flash (High)"),
+            ("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low / Fast)"),
+            ("gemini-4-carbon-low", "Gemini 4 Carbon (Low)"),
+            ("gemini-4-neon-low", "Gemini 4 Neon (Low)"),
         ]
     }
 }
@@ -894,6 +898,10 @@ fn default_mistral_endpoint() -> String {
 
 fn default_anthropic_endpoint() -> String {
     "https://api.anthropic.com/v1".to_string()
+}
+
+pub fn default_gemini_endpoint() -> String {
+    "https://generativelanguage.googleapis.com/v1beta".to_string()
 }
 
 pub fn default_commit_prompt() -> String {
@@ -950,6 +958,10 @@ pub struct AiSettings {
     pub mistral_endpoint: String,
     #[serde(default = "default_anthropic_endpoint")]
     pub anthropic_endpoint: String,
+    #[serde(default = "default_gemini_endpoint")]
+    pub gemini_endpoint: String,
+    #[serde(skip)]
+    pub repo_workdir: Option<std::path::PathBuf>,
 }
 
 impl std::fmt::Debug for AiSettings {
@@ -972,11 +984,19 @@ impl std::fmt::Debug for AiSettings {
             .field("openai_endpoint", &self.openai_endpoint)
             .field("mistral_endpoint", &self.mistral_endpoint)
             .field("anthropic_endpoint", &self.anthropic_endpoint)
+            .field("gemini_endpoint", &self.gemini_endpoint)
+            .field("repo_workdir", &self.repo_workdir)
             .finish()
     }
 }
 
 impl AiSettings {
+    pub fn with_repo_workdir(&self, repo_workdir: Option<std::path::PathBuf>) -> Self {
+        let mut cloned = self.clone();
+        cloned.repo_workdir = repo_workdir;
+        cloned
+    }
+
     /// Effective language sent to AI providers.
     /// When `follow_gui_language` is `true`, returns lowercase 3-letter `AppLanguage::code()`
     /// (e.g., `"eng"`, `"ita"`, `"esp"`, `"fra"`, `"deu"`, `"jpn"`).
@@ -998,9 +1018,10 @@ impl AiSettings {
         match self.provider {
             AiProviderKind::Ollama => self.timeout_ollama_secs.clamp(1, 300),
             AiProviderKind::GeminiAgy => self.timeout_agy_secs.clamp(1, 300),
-            AiProviderKind::OpenAi | AiProviderKind::Anthropic | AiProviderKind::Mistral => {
-                self.timeout_cloud_secs.clamp(1, 300)
-            }
+            AiProviderKind::GeminiApi
+            | AiProviderKind::OpenAi
+            | AiProviderKind::Anthropic
+            | AiProviderKind::Mistral => self.timeout_cloud_secs.clamp(1, 300),
         }
     }
 
@@ -1058,6 +1079,24 @@ impl AiSettings {
                     format!("{base}/messages")
                 }
             }
+            AiProviderKind::GeminiApi => {
+                let raw = self.gemini_endpoint.trim().trim_end_matches('/');
+                let base = if raw.is_empty() {
+                    default_gemini_endpoint()
+                } else {
+                    raw.to_string()
+                };
+                if base.contains(":generateContent") {
+                    base
+                } else {
+                    let model = if self.model.trim().is_empty() {
+                        AiProviderKind::GeminiApi.default_model()
+                    } else {
+                        self.model.trim()
+                    };
+                    format!("{base}/models/{model}:generateContent")
+                }
+            }
             AiProviderKind::GeminiAgy => String::new(),
         }
     }
@@ -1104,6 +1143,8 @@ impl Default for AiSettings {
             openai_endpoint: default_openai_endpoint(),
             mistral_endpoint: default_mistral_endpoint(),
             anthropic_endpoint: default_anthropic_endpoint(),
+            gemini_endpoint: default_gemini_endpoint(),
+            repo_workdir: None,
         }
     }
 }
@@ -4109,6 +4150,26 @@ mod tests {
         assert_eq!(legacy.openai_endpoint, "https://api.openai.com/v1");
         assert_eq!(legacy.mistral_endpoint, "https://api.mistral.ai/v1");
         assert_eq!(legacy.anthropic_endpoint, "https://api.anthropic.com/v1");
+        assert_eq!(
+            legacy.gemini_endpoint,
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
+        assert!(legacy.repo_workdir.is_none());
+
+        let gemini = AiSettings {
+            provider: AiProviderKind::GeminiApi,
+            model: String::new(),
+            ..Default::default()
+        };
+        assert_eq!(gemini.effective_timeout_secs(), 20);
+        assert_eq!(
+            gemini.effective_chat_url(),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+        );
+        let with_wd = gemini.with_repo_workdir(Some(PathBuf::from("/tmp/demo-repo")));
+        assert_eq!(with_wd.repo_workdir.as_deref(), Some(Path::new("/tmp/demo-repo")));
+        let serialized_gemini = serde_json::to_string(&with_wd).expect("serialize AiSettings");
+        assert!(!serialized_gemini.contains("repo_workdir"));
 
         let mut ollama = AiSettings {
             provider: AiProviderKind::Ollama,

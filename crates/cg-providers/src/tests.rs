@@ -2512,4 +2512,232 @@ fn test_h16_azure_devops_reviewer_votes_and_bearer_auth_fallback() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn test_agy_cli_agentic_sandbox_runs_in_repo_workdir_without_anti_tool_prompt() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("active_repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let canonical_repo = repo_dir.canonicalize().unwrap();
+
+    let pwd_file = tmp.path().join("pwd.txt");
+    let argv_file = tmp.path().join("argv.txt");
+    let stdin_file = tmp.path().join("stdin.txt");
+    let script_path = tmp.path().join("mock_agy_agentic.sh");
+
+    let script = format!(
+        "#!/bin/sh\npwd -P > \"{}\"\nprintf '%s\\n' \"$@\" > \"{}\"\ncat > \"{}\"\nprintf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"status\":\"OK\",\"response\":\"Explained cleanly.\"}}}}'\n",
+        pwd_file.display(),
+        argv_file.display(),
+        stdin_file.display()
+    );
+    std::fs::write(&script_path, script).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let settings = AiSettings {
+        provider: AiProviderKind::GeminiAgy,
+        agy_binary: script_path.to_string_lossy().to_string(),
+        ..Default::default()
+    }
+    .with_repo_workdir(Some(canonical_repo.clone()));
+
+    let diff = FileDiffDocument::compute("src/lib.rs", "old();\n", "new();\n", 1);
+    let out = AiAssistant::explain_diff(&settings, &diff).unwrap();
+    assert_eq!(out, "Explained cleanly.");
+
+    let seen_pwd = std::fs::read_to_string(&pwd_file).unwrap();
+    assert_eq!(Path::new(seen_pwd.trim()), canonical_repo.as_path());
+
+    let seen_argv: Vec<String> = std::fs::read_to_string(&argv_file)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert!(seen_argv.iter().any(|a| a == "--sandbox"));
+    assert!(!seen_argv.iter().any(|a| a == "--disable-slash-commands"));
+
+    let seen_stdin = std::fs::read_to_string(&stdin_file).unwrap();
+    assert!(!seen_stdin.contains("Do NOT use or call any tools"));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_agy_resolve_all_conflicts_uses_single_invocation_with_json_schema() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let counter_file = tmp.path().join("calls.count");
+    let argv_file = tmp.path().join("argv.txt");
+    let script_path = tmp.path().join("mock_agy_conflicts.sh");
+
+    let script = format!(
+        "#!/bin/sh\ncount=0\nif [ -f \"{0}\" ]; then count=$(cat \"{0}\"); fi\ncount=$((count + 1))\nprintf '%s' \"$count\" > \"{0}\"\nprintf '%s\\n' \"$@\" > \"{1}\"\ncat >/dev/null\nprintf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"status\":\"OK\",\"structured_output\":{{\"resolutions\":[{{\"id\":0,\"resolved_text\":\"r0\"}},{{\"id\":1,\"resolved_text\":\"r1\"}},{{\"id\":2,\"resolved_text\":\"r2\"}}]}}}}}}'\n",
+        counter_file.display(),
+        argv_file.display()
+    );
+    std::fs::write(&script_path, script).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let make_conflict = |id: usize| {
+        MergeSegment::Conflict(ConflictRegion {
+            id,
+            ours_label: "HEAD".into(),
+            theirs_label: "feature".into(),
+            ours_lines: vec![format!("ours_{id}")],
+            working_tree_ours_lines: vec![format!("ours_{id}")],
+            base_lines: vec![format!("base_{id}")],
+            theirs_lines: vec![format!("theirs_{id}")],
+            working_tree_theirs_lines: vec![format!("theirs_{id}")],
+            choice: ConflictChoice::Unresolved,
+            has_markers: true,
+        })
+    };
+
+    let doc = ThreeWayMergeDocument {
+        file_path: "src/merge_target.rs".into(),
+        ours_header: "HEAD".into(),
+        center_header: "Merged".into(),
+        theirs_header: "feature".into(),
+        segments: vec![
+            MergeSegment::Clean(vec!["fn demo() {".into()]),
+            make_conflict(0),
+            MergeSegment::Clean(vec!["    // middle".into()]),
+            make_conflict(1),
+            make_conflict(2),
+            MergeSegment::Clean(vec!["}".into()]),
+        ],
+        trailing_newline: true,
+        use_crlf: false,
+    };
+
+    let settings = AiSettings {
+        provider: AiProviderKind::GeminiAgy,
+        agy_binary: script_path.to_string_lossy().to_string(),
+        ..Default::default()
+    };
+
+    let (resolved_doc, resolved_count) =
+        AiAssistant::resolve_all_conflicts_in_document(&settings, &doc, None).unwrap();
+    assert_eq!(resolved_count, 3);
+    assert_eq!(resolved_doc.unresolved_conflicts(), 0);
+
+    let resolved_texts: Vec<Vec<String>> = resolved_doc
+        .segments
+        .iter()
+        .filter_map(|seg| match seg {
+            MergeSegment::Conflict(r) => Some(r.resolved_lines()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        resolved_texts,
+        vec![vec!["r0".to_string()], vec!["r1".to_string()], vec!["r2".to_string()]]
+    );
+
+    let invocations = std::fs::read_to_string(&counter_file).unwrap();
+    assert_eq!(invocations.trim(), "1");
+
+    let seen_argv = std::fs::read_to_string(&argv_file).unwrap();
+    assert!(seen_argv.lines().any(|l| l == "--json-schema"));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_agy_cli_retries_without_model_when_legacy_model_unrecognized() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let count_file = tmp.path().join("retry.count");
+    let script_path = tmp.path().join("mock_agy_legacy_model.sh");
+
+    let script = format!(
+        "#!/bin/sh\ncount=0\nif [ -f \"{0}\" ]; then count=$(cat \"{0}\"); fi\ncount=$((count + 1))\nprintf '%s' \"$count\" > \"{0}\"\ncat >/dev/null\nhas_model=0\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--model\" ]; then has_model=1; fi\ndone\nif [ \"$has_model\" = \"1\" ]; then\n  printf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"status\":\"ERROR\",\"error\":\"model old-id is not recognized as a known model\"}}}}'\n  exit 0\nfi\nprintf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"status\":\"OK\",\"response\":\"feat: fallback default model ok\"}}}}'\n",
+        count_file.display()
+    );
+    std::fs::write(&script_path, script).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let settings = AiSettings {
+        provider: AiProviderKind::GeminiAgy,
+        model: "old-id".to_string(),
+        agy_binary: script_path.to_string_lossy().to_string(),
+        ..Default::default()
+    };
+    let diff = FileDiffDocument::compute("a.rs", "1\n", "2\n", 1);
+    let msg = AiAssistant::compose_commit_message(&settings, &[], Some(&diff)).unwrap();
+    assert_eq!(msg, "feat: fallback default model ok");
+    assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "2");
+
+    // Also verify Gemini 4 Hydrogen priority when no Flash model is present
+    let g4_models = AiAssistant::parse_agy_models_output(
+        "gemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-carbon-low\tGemini 4 Carbon (Low)\ngemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n",
+    );
+    assert_eq!(
+        AiAssistant::pick_default_agy_flash_model(&g4_models).as_deref(),
+        Some("gemini-4-hydrogen-low")
+    );
+}
+
+#[test]
+fn test_gemini_api_provider_generate_content_and_missing_key() {
+    let missing = AiSettings {
+        provider: AiProviderKind::GeminiApi,
+        api_key: "   ".to_string(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        AiAssistant::test_connection(&missing),
+        Err(AiError::MissingApiKey {
+            provider: AiProviderKind::GeminiApi
+        })
+    ));
+
+    let srv = LocalMockServer::start(|_i, _req| {
+        let body = serde_json::json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "thought": true, "text": "internal reasoning" },
+                        { "text": "```text\nfeat: gemini api commit\n```" }
+                    ]
+                }
+            }]
+        });
+        (200, vec![], body.to_string())
+    });
+
+    let cfg = AiSettings {
+        provider: AiProviderKind::GeminiApi,
+        model: "gemini-2.5-flash".to_string(),
+        api_key: "AIzaSyMockGeminiKey123".to_string(),
+        gemini_endpoint: format!("{}/v1beta", srv.base_url()),
+        ..Default::default()
+    };
+    let diff = FileDiffDocument::compute("main.rs", "old\n", "new\n", 1);
+    let out = AiAssistant::compose_commit_message(&cfg, &[], Some(&diff)).unwrap();
+    assert_eq!(out, "feat: gemini api commit");
+
+    let reqs = srv.requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].method, "POST");
+    assert_eq!(
+        reqs[0].path_and_query,
+        "/v1beta/models/gemini-2.5-flash:generateContent"
+    );
+    assert!(reqs[0]
+        .headers
+        .iter()
+        .any(|(k, v)| k == "x-goog-api-key" && v == "AIzaSyMockGeminiKey123"));
+    let sent: serde_json::Value = serde_json::from_str(&reqs[0].body).unwrap();
+    assert!(sent["system_instruction"]["parts"][0]["text"].is_string());
+    assert_eq!(sent["contents"][0]["role"], "user");
+    assert!(sent["contents"][0]["parts"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("main.rs"));
+}
+
+
 

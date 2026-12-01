@@ -1303,6 +1303,11 @@ pub struct I18n {
     pub mono_fsmonitor_toggle: &'static str,
     pub job_mono_updated: &'static str,
     pub job_mono_failed: &'static str,
+    pub pref_ai_gemini_endpoint: &'static str,
+    pub pref_ai_agy_tos_note: &'static str,
+    pub log_branch_current: &'static str,
+    pub log_branch_all: &'static str,
+    pub log_branch_filter_hint: &'static str,
 }
 
 pub static I18N_EN: I18n = I18n {
@@ -2424,6 +2429,11 @@ pub static I18N_EN: I18n = I18n {
     mono_fsmonitor_toggle: "Enable Built-in FSMonitor (core.fsmonitor)",
     job_mono_updated: "Monorepo configuration updated.",
     job_mono_failed: "Monorepo operation failed",
+    pref_ai_gemini_endpoint: "Gemini API Base URL:",
+    pref_ai_agy_tos_note: "Runs the official unmodified Antigravity CLI (agy) in sandboxed headless agentic mode inside your repository (no API key required; subject to Google Antigravity Additional Terms of Service).",
+    log_branch_current: "Current Branch",
+    log_branch_all: "All Branches (--all)",
+    log_branch_filter_hint: "Filter branches...",
 };
 
 pub static I18N_IT: I18n = I18n {
@@ -3545,6 +3555,11 @@ pub static I18N_IT: I18n = I18n {
     mono_fsmonitor_toggle: "Attiva FSMonitor Integrato (core.fsmonitor)",
     job_mono_updated: "Configurazione monorepo aggiornata.",
     job_mono_failed: "Operazione monorepo non riuscita",
+    pref_ai_gemini_endpoint: "URL Base API Gemini:",
+    pref_ai_agy_tos_note: "Esegue la CLI ufficiale non modificata Antigravity (agy) in modalità agentica headless con sandbox nel repository attivo (nessuna API key richiesta; soggetto ai Google Antigravity Additional Terms of Service).",
+    log_branch_current: "Ramo Corrente",
+    log_branch_all: "Tutti i Rami (--all)",
+    log_branch_filter_hint: "Filtra rami...",
 };
 
 pub static I18N_ES: I18n = I18n {
@@ -4666,6 +4681,11 @@ pub static I18N_ES: I18n = I18n {
     mono_fsmonitor_toggle: "Activar FSMonitor Integrado (core.fsmonitor)",
     job_mono_updated: "Configuración monorepo actualizada.",
     job_mono_failed: "Error en operación monorepo",
+    pref_ai_gemini_endpoint: "URL Base de API Gemini:",
+    pref_ai_agy_tos_note: "Ejecuta la CLI oficial sin modificar de Antigravity (agy) en modo agéntico headless con sandbox en el repositorio activo (sin clave API; sujeto a los Términos Adicionales de Google Antigravity).",
+    log_branch_current: "Rama Actual",
+    log_branch_all: "Todas las Ramas (--all)",
+    log_branch_filter_hint: "Filtrar ramas...",
 };
 
 pub static I18N_FR: I18n = I18n {
@@ -5787,6 +5807,11 @@ pub static I18N_FR: I18n = I18n {
     mono_fsmonitor_toggle: "Activer FSMonitor Intégré (core.fsmonitor)",
     job_mono_updated: "Configuration monorepo mise à jour.",
     job_mono_failed: "Échec de l'opération monorepo",
+    pref_ai_gemini_endpoint: "URL de base API Gemini :",
+    pref_ai_agy_tos_note: "Exécute le CLI officiel non modifié Antigravity (agy) en mode agentique headless isolé dans le dépôt actif (sans clé API ; soumis aux Conditions d'utilisation supplémentaires de Google Antigravity).",
+    log_branch_current: "Branche Actuelle",
+    log_branch_all: "Toutes les Branches (--all)",
+    log_branch_filter_hint: "Filtrer les branches...",
 };
 
 pub static I18N_DE: I18n = I18n {
@@ -6908,6 +6933,11 @@ pub static I18N_DE: I18n = I18n {
     mono_fsmonitor_toggle: "Integrierten FSMonitor aktivieren (core.fsmonitor)",
     job_mono_updated: "Monorepo-Konfiguration aktualisiert.",
     job_mono_failed: "Monorepo-Vorgang fehlgeschlagen",
+    pref_ai_gemini_endpoint: "Gemini-API-Basis-URL:",
+    pref_ai_agy_tos_note: "Führt die unveränderte offizielle Antigravity-CLI (agy) im isolierten Headless-Agentenmodus im aktiven Repository aus (kein API-Schlüssel erforderlich; unterliegt den zusätzlichen Nutzungsbedingungen von Google Antigravity).",
+    log_branch_current: "Aktueller Branch",
+    log_branch_all: "Alle Branches (--all)",
+    log_branch_filter_hint: "Branches filtern...",
 };
 
 pub static I18N_JA: I18n = I18n {
@@ -8029,6 +8059,11 @@ pub static I18N_JA: I18n = I18n {
     mono_fsmonitor_toggle: "組み込み FSMonitor を有効化 (core.fsmonitor)",
     job_mono_updated: "モノレポ設定を更新しました。",
     job_mono_failed: "モノレポ操作に失敗しました",
+    pref_ai_gemini_endpoint: "Gemini API ベース URL:",
+    pref_ai_agy_tos_note: "未改変の公式 Antigravity CLI (agy) をアクティブなリポジトリ内でサンドボックス化されたヘッドレス・エージェントモードで実行します（API キー不要、Google Antigravity 追加利用規約が適用されます）。",
+    log_branch_current: "現在のブランチ",
+    log_branch_all: "すべてのブランチ (--all)",
+    log_branch_filter_hint: "ブランチを絞り込む...",
 };
 
 impl I18n {
@@ -8161,6 +8196,11 @@ mod tests {
                 tr.status_accounts_need_reauth,
                 tr.btn_apply,
                 tr.btn_close,
+                tr.pref_ai_gemini_endpoint,
+                tr.pref_ai_agy_tos_note,
+                tr.log_branch_current,
+                tr.log_branch_all,
+                tr.log_branch_filter_hint,
             ] {
                 assert!(!val.trim().is_empty());
             }

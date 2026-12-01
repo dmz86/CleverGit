@@ -154,7 +154,9 @@ impl CleverGitApp {
             }
             app.request_refresh_repository(&cc.egui_ctx);
         }
-        app.spawn_fetch_agy_models(&cc.egui_ctx, false);
+        if app.config.ai.provider == cg_core::AiProviderKind::GeminiAgy {
+            app.spawn_fetch_agy_models(&cc.egui_ctx, false);
+        }
         app
     }
 
