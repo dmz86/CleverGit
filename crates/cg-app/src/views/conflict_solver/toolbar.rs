@@ -106,6 +106,17 @@ impl CleverGitApp {
                 self.conflict.redo_edit();
                 ui.close_menu();
             }
+            if ui
+                .button(format!(
+                    "{} ({})",
+                    tr.diff_search_hint.trim_end_matches("..."),
+                    format_primary_shortcut("F")
+                ))
+                .clicked()
+            {
+                self.conflict.search.open_and_focus();
+                ui.close_menu();
+            }
             ui.separator();
             let ai_busy = self.jobs.is_ai_busy();
             if ui

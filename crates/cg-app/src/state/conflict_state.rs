@@ -1,8 +1,13 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use cg_core::{PersistedConflictLayout, WorkspaceConfig};
 use cg_diff::{
     ConflictChoice, ConflictEditHistory, ConflictSolverLayout, MergeSegment,
-    ThreeWayMergeDocument,
+    ThreeWayMergeDocument, ThreeWayPaneProjection,
 };
+
+use crate::widgets::diff_search::{DiffSearchMatch, DiffSearchState, find_match_byte_ranges};
 
 pub(crate) struct ConflictSolverState {
     pub(crate) show_conflict_solver_window: bool,
@@ -21,6 +26,7 @@ pub(crate) struct ConflictSolverState {
     pub(crate) ai_pending_suggestion: Option<(usize, String)>,
     pub(crate) ai_error: Option<String>,
     pub(crate) inline_editor_widget_id: Option<eframe::egui::Id>,
+    pub(crate) search: DiffSearchState,
 }
 
 impl ConflictSolverState {
@@ -50,6 +56,7 @@ impl ConflictSolverState {
             ai_pending_suggestion: None,
             ai_error: None,
             inline_editor_widget_id: None,
+            search: DiffSearchState::default(),
         }
     }
 
@@ -177,5 +184,98 @@ impl ConflictSolverState {
         self.ai_pending_suggestion = None;
         self.ai_error = None;
         self.inline_editor_widget_id = None;
+        self.search = DiffSearchState::default();
+    }
+
+    pub(crate) fn sync_search_matches(
+        &mut self,
+        proj: &ThreeWayPaneProjection,
+        show_left: bool,
+        show_right: bool,
+    ) {
+        if !self.search.open || self.search.query.is_empty() {
+            self.search.set_matches(0, Vec::new());
+            return;
+        }
+        let mut hasher = DefaultHasher::new();
+        self.conflict_doc.file_path.hash(&mut hasher);
+        self.search.query.hash(&mut hasher);
+        self.search.case_sensitive.hash(&mut hasher);
+        show_left.hash(&mut hasher);
+        show_right.hash(&mut hasher);
+        proj.left_lines.len().hash(&mut hasher);
+        proj.center_lines.len().hash(&mut hasher);
+        proj.right_lines.len().hash(&mut hasher);
+        for l in &proj.center_lines {
+            l.text.hash(&mut hasher);
+        }
+        let key = hasher.finish();
+        if self.search.last_key == key {
+            return;
+        }
+
+        let query = &self.search.query;
+        let cs = self.search.case_sensitive;
+        let max_rows = proj
+            .left_lines
+            .len()
+            .max(proj.center_lines.len())
+            .max(proj.right_lines.len());
+        let mut matches = Vec::new();
+        for r_idx in 0..max_rows {
+            if show_left && let Some(l) = proj.left_lines.get(r_idx) {
+                for (s, e) in find_match_byte_ranges(&l.text, query, cs) {
+                    matches.push(DiffSearchMatch {
+                        row_idx: r_idx,
+                        side: 0,
+                        byte_start: s,
+                        byte_end: e,
+                    });
+                }
+            }
+            if let Some(c) = proj.center_lines.get(r_idx) {
+                for (s, e) in find_match_byte_ranges(&c.text, query, cs) {
+                    matches.push(DiffSearchMatch {
+                        row_idx: r_idx,
+                        side: 1,
+                        byte_start: s,
+                        byte_end: e,
+                    });
+                }
+            }
+            if show_right && let Some(r) = proj.right_lines.get(r_idx) {
+                for (s, e) in find_match_byte_ranges(&r.text, query, cs) {
+                    matches.push(DiffSearchMatch {
+                        row_idx: r_idx,
+                        side: 2,
+                        byte_start: s,
+                        byte_end: e,
+                    });
+                }
+            }
+        }
+        self.search.set_matches(key, matches);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_conflict_3way_search_matches_across_ours_center_theirs() {
+        let mut st = ConflictSolverState::from_config(&WorkspaceConfig::default());
+        st.on_doc_loaded(ThreeWayMergeDocument::parse_conflicted_text(
+            "src/lib.rs",
+            "fn start() {}\n<<<<<<< HEAD\nlet needle_ours = 1;\n=======\nlet needle_theirs = 2;\n>>>>>>> feat\n",
+        ));
+        st.search.open_and_focus();
+        st.search.query = "needle".to_string();
+        let proj = st.conflict_doc.project_panes(st.active_conflict_id, false);
+        st.sync_search_matches(&proj, true, true);
+        assert!(st.search.open);
+        assert!(st.search.matches.iter().any(|m| m.side == 0));
+        assert!(st.search.matches.iter().any(|m| m.side == 1));
+        assert!(st.search.matches.iter().any(|m| m.side == 2));
     }
 }

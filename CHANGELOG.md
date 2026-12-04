@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [2.3.1] — 2026-12-04
+
+### Fixed & Improved
+- **Unified Diff Overview Scrollbar (2-Way, 3-Way & Unified)**:
+  - Added a unified vertical scrollbar with proportional diff and conflict overview markers, smooth thumb drag, and 1-click/drag jump navigation across **2-Way Side-by-Side** (Compact & Non-Compact, both in `Changes Dock` and standalone `File Compare`), **3-Way Comparison / Conflict Solver** (including `LeftRightAboveMerge`), **Working Tree Unified**, and **Commit Inspector** diffs.
+  - Eliminated vertical `item_spacing` row drift in virtualized `show_rows` scroll areas and consolidated scrollbar indicators into a single aligned handle.
+- **Column-Isolated Text Selection & Copy Across All Comparisons**:
+  - Added character-level and multi-line mouse drag selection, double-click word selection, `Shift+Click`, `Ctrl/Cmd+C` (`Event::Copy`), `Ctrl/Cmd+A`, `Esc`, and localized right-click copy menus (`Copy Selection`, `Copy Line`, `Select All` across all 6 languages) in all 2-Way, 3-Way, Unified, Wrapped, and PR inline review panes without copying line numbers or `+`/`-` prefixes.
+- **`Ctrl+F` / `Cmd+F` Search in 3-Way Conflict Solver & Standalone File Compare**:
+  - Enabled `Ctrl+F` / `Cmd+F` in-file search with match counters, `Enter` / `Shift+Enter` navigation, auto-scroll, and syntax-aware match highlighting across `Ours`, `Merged Result`, and `Theirs` in both the `Conflict Solver` perspective and standalone `3-Way` / `2-Way` windows.
+- **In-Place Single-Line Modification Staging (`+L` / `-L` / `xL`)**:
+  - Staging, unstaging, or discarding a modified line now applies an atomic `-old` -> `+new` replacement patch (`build_smart_line_patch_with_direction`) instead of duplicating or deleting the whole line.
+- **Exclusive Per-Tile Keyboard Focus**:
+  - Unified keyboard navigation ownership (`ActiveKeyboardOwner`) with automatic click-region focus routing and event consumption across `Branches`, `Files`, `Commit Graph`, `Journal`, `Commit Changed Files`, `DeepGit Blame`, `Changes`, `Commit`, and `Repositories`, ensuring arrow keys act exclusively on the currently focused tile.
+
+---
+
 ## [2.3.0] — 2026-12-01
 
 ### Added & Changed

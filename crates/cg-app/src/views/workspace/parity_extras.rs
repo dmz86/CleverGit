@@ -204,15 +204,19 @@ impl CleverGitApp {
                                 .inner_margin(egui::Margin::symmetric(4, 0))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
+                                        let tr_row = self.config.i18n();
                                         let gutter = if w_idx == 0 {
                                             ln_txt.as_str()
                                         } else {
                                             "          ."
                                         };
-                                        ui.label(
-                                            RichText::new(gutter)
-                                                .font(FontId::monospace(11.5))
-                                                .color(if is_moved { move_col } else { muted }),
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(gutter)
+                                                    .font(FontId::monospace(11.5))
+                                                    .color(if is_moved { move_col } else { muted }),
+                                            )
+                                            .selectable(false),
                                         );
                                         let job = syntax_highlight_line_job_with_matches(
                                             seg,
@@ -222,7 +226,13 @@ impl CleverGitApp {
                                             None,
                                             &[],
                                         );
-                                        ui.label(job);
+                                        let code_resp = ui.add(egui::Label::new(job).selectable(true));
+                                        code_resp.context_menu(|ui| {
+                                            if ui.button(tr_row.diff_ctx_copy_line).clicked() {
+                                                ui.ctx().copy_text(line.text.clone());
+                                                ui.close_menu();
+                                            }
+                                        });
                                     });
                                 });
                         }

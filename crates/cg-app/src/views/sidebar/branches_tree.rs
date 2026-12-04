@@ -79,8 +79,7 @@ impl CleverGitApp {
                             ui.horizontal(|ui| {
                                 ui.add_space(10.0);
                                 if ui.small_button(tr.btn_save_local_stash).clicked() {
-                                    self.layout_state.branch_tree_focused = true;
-                                    self.layout_state.branch_tree_cursor = Some(idx);
+                                    self.focus_branch_tree(&ctx, Some(idx));
                                     self.modals.new_stash_message =
                                         cg_providers::AiAssistant::suggest_stash_name(&self.snapshot.files);
                                     self.modals.show_stash_modal = true;
@@ -103,20 +102,23 @@ impl CleverGitApp {
     }
 
     fn handle_branch_tree_keyboard_nav(&mut self, ctx: &egui::Context) {
-        if !self.layout_state.branch_tree_focused || ctx.wants_keyboard_input() {
+        if self.active_keyboard_owner() != crate::state::actions::ActiveKeyboardOwner::BranchesTree
+            || ctx.wants_keyboard_input()
+            || ctx.memory(|m| m.any_popup_open())
+        {
             return;
         }
         let rows = &self.caches.sidebar_branch_rows.rows;
         if rows.is_empty() {
             return;
         }
-        let (up, down, left, right, enter) = ctx.input(|i| {
+        let (up, down, left, right, enter) = ctx.input_mut(|i| {
             (
-                i.key_pressed(Key::ArrowUp),
-                i.key_pressed(Key::ArrowDown),
-                i.key_pressed(Key::ArrowLeft),
-                i.key_pressed(Key::ArrowRight),
-                i.key_pressed(Key::Enter),
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowLeft),
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowRight),
+                i.consume_key(egui::Modifiers::NONE, Key::Enter),
             )
         });
         let cur = self
@@ -232,8 +234,7 @@ impl CleverGitApp {
             });
         }
         if resp.clicked() {
-            self.layout_state.branch_tree_focused = true;
-            self.layout_state.branch_tree_cursor = Some(row_idx);
+            self.focus_branch_tree(ctx, Some(row_idx));
             if is_open {
                 self.layout_state.collapsed_branch_sections.insert(key);
             } else {
@@ -274,8 +275,7 @@ impl CleverGitApp {
                 st.selector, st.message, tr.log_stash_local, tr.sb_pop_stash, tr.sb_drop_stash
             ));
         if resp.clicked() {
-            self.layout_state.branch_tree_focused = true;
-            self.layout_state.branch_tree_cursor = Some(row_idx);
+            self.focus_branch_tree(ctx, Some(row_idx));
             self.request_select_commit(ctx, &st.oid);
         }
         if resp.double_clicked()
@@ -392,8 +392,7 @@ impl CleverGitApp {
             .inner
             .on_hover_text(format!("{}\n{}", br.name, tr.sb_checkout));
         if resp.clicked() {
-            self.layout_state.branch_tree_focused = true;
-            self.layout_state.branch_tree_cursor = Some(row_idx);
+            self.focus_branch_tree(ctx, Some(row_idx));
         }
         if resp.double_clicked() && br.is_remote {
             let local_target = br.name.split_once('/').map(|(_, r)| r).unwrap_or(&br.name);
@@ -477,8 +476,7 @@ impl CleverGitApp {
             })
             .inner;
         if resp.clicked() {
-            self.layout_state.branch_tree_focused = true;
-            self.layout_state.branch_tree_cursor = Some(row_idx);
+            self.focus_branch_tree(ctx, Some(row_idx));
             self.request_select_commit(ctx, &tag.oid);
         }
         resp.context_menu(|ui| {
@@ -582,16 +580,16 @@ impl CleverGitApp {
             );
         }
 
-        let ctx = ui.ctx().clone();
+        let ctx_val = ui.ctx().clone();
+        let ctx = &ctx_val;
         let resp = resp.on_hover_text(format!("{} ({})\n{}", br.name, br.last_subject, tr.sb_checkout));
         if resp.clicked() {
-            self.layout_state.branch_tree_focused = true;
-            self.layout_state.branch_tree_cursor = Some(row_idx);
+            self.focus_branch_tree(ctx, Some(row_idx));
             if !br.is_current {
-                self.checkout_target_with_autostash(&ctx, &br.name);
+                self.checkout_target_with_autostash(ctx, &br.name);
             }
         }
-        resp.context_menu(|ui| self.render_branch_leaf_context_menu(ui, &ctx, br));
+        resp.context_menu(|ui| self.render_branch_leaf_context_menu(ui, ctx, br));
     }
 
     fn render_branch_leaf_context_menu(

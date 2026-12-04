@@ -364,3 +364,114 @@ fn snapshot_disk_cache_roundtrip_and_repo_path_guard() {
             .is_none()
     );
 }
+
+#[test]
+fn test_clicking_across_branches_files_commit_graph_changes_keeps_arrow_focus_exclusive() {
+    use cg_git::{FileChangeKind, FileStatusEntry};
+    use eframe::egui::{Event, Key, Modifiers, RawInput};
+
+    let ctx = egui::Context::default();
+    let mut app = CleverGitApp::new_for_test(WorkspaceConfig {
+        active_perspective: WindowPerspective::Standard,
+        ..Default::default()
+    });
+    let oid1 = "1111111111111111111111111111111111111111";
+    let oid2 = "2222222222222222222222222222222222222222";
+    app.snapshot.branches_local = vec![
+        BranchInfo {
+            name: "main".into(),
+            full_ref: "refs/heads/main".into(),
+            is_current: true,
+            is_remote: false,
+            upstream: None,
+            ahead: 0,
+            behind: 0,
+            head_oid: oid1.into(),
+            last_subject: "first".into(),
+        },
+        BranchInfo {
+            name: "dev".into(),
+            full_ref: "refs/heads/dev".into(),
+            is_current: false,
+            is_remote: false,
+            upstream: None,
+            ahead: 0,
+            behind: 0,
+            head_oid: oid2.into(),
+            last_subject: "second".into(),
+        },
+    ];
+    app.snapshot.files = vec![
+        FileStatusEntry {
+            path: "a.rs".into(),
+            orig_path: None,
+            index_status: FileChangeKind::Clean,
+            worktree_status: FileChangeKind::Modified,
+            is_conflicted: false,
+            is_submodule: false,
+        },
+        FileStatusEntry {
+            path: "b.rs".into(),
+            orig_path: None,
+            index_status: FileChangeKind::Clean,
+            worktree_status: FileChangeKind::Modified,
+            is_conflicted: false,
+            is_submodule: false,
+        },
+    ];
+    let mk = |oid: &str, short: &str, parents: Vec<String>| CommitNode {
+        oid: oid.into(),
+        short_oid: short.into(),
+        parents,
+        author_name: "Dev".into(),
+        author_email: "dev@example.com".into(),
+        timestamp: 1_700_000_000,
+        date_relative: "now".into(),
+        subject: short.into(),
+        body: String::new(),
+        refs: vec![],
+        is_head: oid == oid1,
+        is_unpushed: false,
+        is_signed: false,
+    };
+    app.snapshot.commits = vec![mk(oid1, "1111111", vec![oid2.into()]), mk(oid2, "2222222", vec![])];
+    app.graph_layout = CommitGraphLayout::build(&app.snapshot.commits, &app.config.ref_group_spec);
+    app.selection.selected_file_path = Some("a.rs".into());
+    app.selection.selected_commit_oid = Some(oid1.into());
+    let _ = ctx.run(RawInput::default(), |c| app.render_obsidian_frame(c));
+
+    app.focus_branch_tree(&ctx, Some(0));
+    app.focus_files_table(&ctx, false);
+    app.focus_commit_graph(&ctx);
+    assert!(!app.layout_state.branch_tree_focused);
+    assert!(app.selection.files_focus_staged.is_none());
+    let arrow_down = RawInput {
+        events: vec![Event::Key {
+            key: Key::ArrowDown,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    let _ = ctx.run(arrow_down, |c| app.render_obsidian_frame(c));
+    assert_eq!(app.layout_state.branch_tree_cursor, Some(0));
+    assert_eq!(app.selection.selected_file_path.as_deref(), Some("a.rs"));
+    assert_eq!(app.selection.selected_commit_oid.as_deref(), Some(oid2));
+
+    app.clear_all_tile_list_focus();
+    let arrow_up = RawInput {
+        events: vec![Event::Key {
+            key: Key::ArrowUp,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    let _ = ctx.run(arrow_up, |c| app.render_obsidian_frame(c));
+    assert_eq!(app.selection.selected_commit_oid.as_deref(), Some(oid2));
+    assert_eq!(app.selection.selected_file_path.as_deref(), Some("a.rs"));
+}

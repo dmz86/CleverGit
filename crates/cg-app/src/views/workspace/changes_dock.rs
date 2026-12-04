@@ -4,7 +4,7 @@ use eframe::egui::{self, Align, CornerRadius, FontFamily, FontId, Layout, Pos2, 
 
 use super::changes_unified::render_diff_h_scrollbar;
 use crate::app::CleverGitApp;
-use crate::state::{DiffViewStyle, PendingConfirmAction, WorkspaceTile};
+use crate::state::{DiffViewStyle, WorkspaceTile};
 use crate::syntax::SyntaxLanguage;
 use crate::theme::fonts::measure_text_width;
 use crate::theme::palette::{diff_hidden_ctx_bg, dock_header_bg, panel_border_color};
@@ -18,7 +18,6 @@ use crate::widgets::virtual_diff::{
     SbsLineRenderOptions, SbsPatchAction, paint_sbs_line_pair_with_options,
 };
 use crate::widgets::{apply_accessible_button, paint_clipped_text, paint_focus_ring};
-use crate::worker::{LocalGitOp, MutationPostHint};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChangesHeaderMode {
@@ -512,11 +511,13 @@ impl CleverGitApp {
         }
 
         if sbs_rows.is_empty() {
-            self.render_sbs_fallback_preview(ui, scroll_area, lang, &mut pending_action);
+            self.render_sbs_fallback_preview(ui, scroll_area, avail_w, scroll_h, lang, &mut pending_action);
         } else {
             self.render_sbs_diff_rows(
                 ui,
                 scroll_area,
+                avail_w,
+                scroll_h,
                 &sbs_rows,
                 lang,
                 tr,
@@ -524,6 +525,12 @@ impl CleverGitApp {
                 &mut pending_action,
             );
         }
+        crate::widgets::diff_text_selection::finalize_sbs_selection_shortcuts(
+            ctx,
+            egui::Id::new("wt_sbs_sel"),
+            &sbs_rows,
+            self.selection.current_diff.as_ref().map(|d| d.new_lines_full.as_slice()),
+        );
 
         if max_h_scroll > 0.5 {
             render_diff_h_scrollbar(
@@ -548,6 +555,8 @@ impl CleverGitApp {
         &mut self,
         ui: &mut egui::Ui,
         scroll_area: egui::ScrollArea,
+        avail_w: f32,
+        scroll_h: f32,
         lang: SyntaxLanguage,
         pending_action: &mut Option<SbsPatchAction>,
     ) {
@@ -557,7 +566,19 @@ impl CleverGitApp {
             .as_ref()
             .map(|d| d.new_lines_full.len())
             .unwrap_or(0);
-        scroll_area.show_rows(ui, 19.0, preview_len, |ui, row_range| {
+        let palette_copy = self.palette.clone();
+        crate::widgets::diff_overview_bar::with_diff_overview_bar(
+            ui,
+            "wt_sbs_fallback_ov",
+            scroll_area,
+            avail_w,
+            scroll_h,
+            19.0,
+            preview_len,
+            &[],
+            &palette_copy,
+            |ui, sa| {
+                let out = sa.show_rows(ui, 19.0, preview_len, |ui, row_range| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for idx in row_range {
                 let line = self
@@ -581,6 +602,8 @@ impl CleverGitApp {
                     Vec::new()
                 };
                 let opts = SbsLineRenderOptions {
+                    row_index: idx,
+                    selection_scope_id: egui::Id::new("wt_sbs_sel"),
                     selected_file_staged: self.selection.selected_file_staged,
                     hunk_index: 0,
                     is_first_in_group: false,
@@ -602,7 +625,10 @@ impl CleverGitApp {
                     pending_action,
                 );
             }
-        });
+                });
+                crate::widgets::diff_overview_bar::DiffScrollMetrics::from_output(&out)
+            },
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -610,13 +636,28 @@ impl CleverGitApp {
         &mut self,
         ui: &mut egui::Ui,
         scroll_area: egui::ScrollArea,
+        avail_w: f32,
+        scroll_h: f32,
         sbs_rows: &[SideBySideRow],
         lang: SyntaxLanguage,
         tr: &'static I18n,
         toggle_block: &mut Option<usize>,
         pending_action: &mut Option<SbsPatchAction>,
     ) {
-        scroll_area.show_rows(ui, 19.0, sbs_rows.len(), |ui, row_range| {
+        let markers = crate::widgets::diff_overview_bar::build_sbs_overview_markers(sbs_rows);
+        let palette_copy = self.palette.clone();
+        crate::widgets::diff_overview_bar::with_diff_overview_bar(
+            ui,
+            "wt_sbs_diff_ov",
+            scroll_area,
+            avail_w,
+            scroll_h,
+            19.0,
+            sbs_rows.len(),
+            &markers,
+            &palette_copy,
+            |ui, sa| {
+                let out = sa.show_rows(ui, 19.0, sbs_rows.len(), |ui, row_range| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for r_idx in row_range {
                 match &sbs_rows[r_idx] {
@@ -673,6 +714,8 @@ impl CleverGitApp {
                             Vec::new()
                         };
                         let opts = SbsLineRenderOptions {
+                            row_index: r_idx,
+                            selection_scope_id: egui::Id::new("wt_sbs_sel"),
                             selected_file_staged: self.selection.selected_file_staged,
                             hunk_index: *hunk_index,
                             is_first_in_group: *is_first_in_group,
@@ -696,79 +739,9 @@ impl CleverGitApp {
                     }
                 }
             }
-        });
-    }
-
-    fn apply_sbs_patch_action(
-        &mut self,
-        ctx: &egui::Context,
-        action: Option<SbsPatchAction>,
-        tr: &'static I18n,
-    ) {
-        let Some(act) = action else {
-            return;
-        };
-        let Some(repo) = self.config.active_repo_path.clone() else {
-            return;
-        };
-        let (patch_opt, reverse_index, discard_wt, lbl) = match act {
-            SbsPatchAction::Hunk {
-                hunk_index,
-                reverse,
-                discard_wt,
-            } => (
-                self.selection
-                    .current_diff
-                    .as_ref()
-                    .and_then(|d| d.build_hunk_patch_with_direction(hunk_index, reverse || discard_wt)),
-                reverse,
-                discard_wt,
-                if reverse {
-                    tr.changes_unstage_hunk_btn
-                } else {
-                    tr.changes_stage_hunk_btn
-                },
-            ),
-            SbsPatchAction::SingleLine {
-                hunk_index,
-                line_idx_in_hunk,
-                reverse,
-                discard_wt,
-            } => (
-                self.selection.current_diff.as_ref().and_then(|d| {
-                    d.build_single_line_patch_with_direction(
-                        hunk_index,
-                        line_idx_in_hunk,
-                        reverse || discard_wt,
-                    )
-                }),
-                reverse,
-                discard_wt,
-                if reverse {
-                    tr.changes_unstage_line
-                } else {
-                    tr.changes_stage_line
-                },
-            ),
-        };
-        let Some(patch) = patch_opt else {
-            return;
-        };
-        if discard_wt {
-            let path = self.selection.selected_file_path.clone().unwrap_or_default();
-            self.request_confirmation(PendingConfirmAction::DiscardPatch { repo, path, patch });
-        } else {
-            self.dispatch_local_git_action(
-                ctx,
-                LocalGitOp::ApplyPatchToIndex {
-                    repo,
-                    patch,
-                    reverse: reverse_index,
-                },
-                lbl,
-                lbl.to_string(),
-                MutationPostHint::None,
-            );
-        }
+                });
+                crate::widgets::diff_overview_bar::DiffScrollMetrics::from_output(&out)
+            },
+        );
     }
 }

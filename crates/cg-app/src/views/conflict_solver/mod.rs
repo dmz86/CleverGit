@@ -53,6 +53,13 @@ impl CleverGitApp {
             self.save_resolved_conflict_to_repo(ctx);
             return;
         }
+        if ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)
+                || i.consume_key(egui::Modifiers::CTRL, egui::Key::F)
+        }) {
+            self.conflict.search.open_and_focus();
+            return;
+        }
         if ctx.wants_keyboard_input() {
             return;
         }
@@ -70,7 +77,12 @@ impl CleverGitApp {
                 || i.consume_key(egui::Modifiers::CTRL, egui::Key::Z)
         }) {
             self.conflict.undo_edit();
+        } else if self.conflict.search.open
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.conflict.search.close();
         } else if !ctx.memory(|m| m.any_popup_open())
+            && !crate::widgets::diff_text_selection::has_any_diff_selection(ctx)
             && !self.conflict.history.can_undo()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
@@ -89,6 +101,14 @@ impl CleverGitApp {
             self.render_conflict_menu_bar(ui, tr);
         }
         self.render_conflict_main_toolbar(ui, tr);
+        if self.conflict.search.open {
+            let _ = crate::widgets::diff_search::render_diff_search_bar(
+                ui,
+                &mut self.conflict.search,
+                &self.palette,
+                tr,
+            );
+        }
         self.render_conflict_ai_bar(ui, is_standalone_window, tr);
         if self.conflict.save_guard_error.is_some() {
             ui.add_space(3.0);
@@ -115,10 +135,11 @@ impl CleverGitApp {
                 | ConflictSolverLayout::MergeAndRight
                 | ConflictSolverLayout::LeftRightAboveMerge
         );
+        self.conflict.sync_search_matches(&proj, show_left, show_right);
 
         let total_w = ui.available_width().max(300.0);
-        let scroll_reserve = ui.spacing().scroll.allocated_width();
-        let canvas_w = (total_w - scroll_reserve).max(300.0);
+        let ov_w = crate::widgets::diff_overview_bar::DIFF_OVERVIEW_BAR_W;
+        let canvas_w = (total_w - ov_w).max(300.0);
         let gutter_w = 56.0f32;
         let num_gutters = if !is_merge_below && show_left && show_right { 2.0 } else { 1.0 };
         let num_panes = if !is_merge_below && show_left && show_right { 3.0 } else { 2.0 };
@@ -169,6 +190,13 @@ impl CleverGitApp {
                 tr,
             );
         }
+        let cs_ctx = ui.ctx().clone();
+        crate::widgets::diff_text_selection::finalize_3way_selection_shortcuts(
+            &cs_ctx,
+            is_standalone_window,
+            &proj,
+            is_merge_below,
+        );
         if let Some((cid, choice)) = pending_choice {
             self.conflict.apply_choice_with_history(cid, choice);
         }

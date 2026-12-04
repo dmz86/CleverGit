@@ -388,6 +388,9 @@ impl CleverGitApp {
                 WindowPerspective::DeepGit => {
                     self.selection.blame_search.open_and_focus();
                 }
+                WindowPerspective::ConflictSolver => {
+                    self.conflict.search.open_and_focus();
+                }
                 _ => {}
             }
         }
@@ -403,6 +406,9 @@ impl CleverGitApp {
                 }
                 WindowPerspective::DeepGit if self.selection.blame_search.open => {
                     self.selection.blame_search.close();
+                }
+                WindowPerspective::ConflictSolver if self.conflict.search.open => {
+                    self.conflict.search.close();
                 }
                 _ => {}
             }

@@ -32,9 +32,11 @@ impl CleverGitApp {
                 ui.vertical(|ui| {
                     let header_h =
                         self.render_journal_dock_header(ui, &ctx, w, header_bg, tr.panel_journal_short);
+                    self.handle_journal_keyboard_nav(&ctx);
                     let scroll_h = (height - header_h - 2.0).max(40.0);
                     let select_commit = self.render_journal_commit_rows(ui, scroll_h);
                     if let Some((oid, open_full)) = select_commit {
+                        self.focus_journal(&ctx);
                         self.request_select_commit(&ctx, &oid);
                         if open_full {
                             self.config.active_perspective = WindowPerspective::LogGraph;
@@ -43,6 +45,48 @@ impl CleverGitApp {
                     }
                 });
             });
+    }
+
+    fn handle_journal_keyboard_nav(&mut self, ctx: &egui::Context) {
+        if self.active_keyboard_owner() != crate::state::actions::ActiveKeyboardOwner::Journal
+            || ctx.wants_keyboard_input()
+            || ctx.memory(|m| m.any_popup_open())
+        {
+            return;
+        }
+        let commits = self
+            .parity
+            .journal_aux_commits
+            .as_deref()
+            .unwrap_or(&self.snapshot.commits);
+        if commits.is_empty() {
+            return;
+        }
+        let (up, down, enter) = ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+            )
+        });
+        if up || down {
+            let cur = self
+                .selection
+                .selected_commit_oid
+                .as_deref()
+                .and_then(|oid| commits.iter().position(|c| c.oid == oid))
+                .unwrap_or(0);
+            let next = if down {
+                (cur + 1).min(commits.len() - 1)
+            } else {
+                cur.saturating_sub(1)
+            };
+            let oid = commits[next].oid.clone();
+            self.request_select_commit(ctx, &oid);
+        } else if enter {
+            self.config.active_perspective = WindowPerspective::LogGraph;
+            self.mark_config_dirty(ctx);
+        }
     }
 
     fn render_journal_dock_header(

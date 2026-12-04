@@ -296,3 +296,69 @@ pub(crate) fn render_diff_search_bar(
     let _ = StrokeKind::Inside;
     action
 }
+
+pub(crate) fn sync_sbs_search_matches(
+    search: &mut DiffSearchState,
+    seed: u64,
+    sbs_rows: &[cg_diff::SideBySideRow],
+    fallback_lines: Option<&[String]>,
+) {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    if !search.open || search.query.is_empty() {
+        search.set_matches(0, Vec::new());
+        return;
+    }
+    let mut hasher = DefaultHasher::new();
+    seed.hash(&mut hasher);
+    search.query.hash(&mut hasher);
+    search.case_sensitive.hash(&mut hasher);
+    sbs_rows.len().hash(&mut hasher);
+    let key = hasher.finish();
+    if search.last_key == key {
+        return;
+    }
+
+    let mut matches = Vec::new();
+    let q = &search.query;
+    let cs = search.case_sensitive;
+    if !sbs_rows.is_empty() {
+        for (r_idx, row) in sbs_rows.iter().enumerate() {
+            if let cg_diff::SideBySideRow::LinePair { left, right, .. } = row {
+                if let Some(c) = left {
+                    for (s, e) in find_match_byte_ranges(&c.text, q, cs) {
+                        matches.push(DiffSearchMatch {
+                            row_idx: r_idx,
+                            side: 0,
+                            byte_start: s,
+                            byte_end: e,
+                        });
+                    }
+                }
+                if let Some(c) = right {
+                    for (s, e) in find_match_byte_ranges(&c.text, q, cs) {
+                        matches.push(DiffSearchMatch {
+                            row_idx: r_idx,
+                            side: 1,
+                            byte_start: s,
+                            byte_end: e,
+                        });
+                    }
+                }
+            }
+        }
+    } else if let Some(lines) = fallback_lines {
+        for (r_idx, line) in lines.iter().enumerate() {
+            for (s, e) in find_match_byte_ranges(line, q, cs) {
+                matches.push(DiffSearchMatch {
+                    row_idx: r_idx,
+                    side: 0,
+                    byte_start: s,
+                    byte_end: e,
+                });
+            }
+        }
+    }
+    search.set_matches(key, matches);
+}

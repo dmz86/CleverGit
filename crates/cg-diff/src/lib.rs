@@ -1016,6 +1016,148 @@ impl FileDiffDocument {
         }
         Some(out)
     }
+
+    /// Find the `(del_line_idx, add_line_idx)` pair inside `hunk_index` if `line_index` belongs to
+    /// an aligned modified line pair (`k`-th deletion paired with `k`-th addition in a change cluster).
+    pub fn find_paired_modification(
+        &self,
+        hunk_index: usize,
+        line_index: usize,
+    ) -> Option<(usize, usize)> {
+        let hunk = self.hunks.get(hunk_index)?;
+        if line_index >= hunk.lines.len() || hunk.lines[line_index].kind == DiffLineKind::Context {
+            return None;
+        }
+        let mut idx = 0usize;
+        while idx < hunk.lines.len() {
+            if hunk.lines[idx].kind == DiffLineKind::Context {
+                idx += 1;
+                continue;
+            }
+            let cluster_start = idx;
+            let mut dels = Vec::new();
+            let mut adds = Vec::new();
+            while idx < hunk.lines.len() && hunk.lines[idx].kind != DiffLineKind::Context {
+                match hunk.lines[idx].kind {
+                    DiffLineKind::Deletion => dels.push(idx),
+                    DiffLineKind::Addition => adds.push(idx),
+                    DiffLineKind::Context => unreachable!(),
+                }
+                idx += 1;
+            }
+            if line_index >= cluster_start && line_index < idx {
+                let paired_len = dels.len().min(adds.len());
+                for k in 0..paired_len {
+                    if dels[k] == line_index || adds[k] == line_index {
+                        return Some((dels[k], adds[k]));
+                    }
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Generate an atomic replacement unified patch (`-old_line` + `+new_line`) for a paired
+    /// modified line, anchored in `old_lines_full` when `reverse == false` (Stage Line) and in
+    /// `new_lines_full` when `reverse == true` (Unstage Line / Discard Line).
+    pub fn build_modified_pair_patch_with_direction(
+        &self,
+        hunk_index: usize,
+        del_line_index: usize,
+        add_line_index: usize,
+        reverse: bool,
+    ) -> Option<String> {
+        if self.is_new_file || self.is_deleted_file {
+            return None;
+        }
+        let hunk = self.hunks.get(hunk_index)?;
+        let del_line = hunk.lines.get(del_line_index)?;
+        let add_line = hunk.lines.get(add_line_index)?;
+        if del_line.kind != DiffLineKind::Deletion || add_line.kind != DiffLineKind::Addition {
+            return None;
+        }
+
+        let mut out = String::new();
+        let (hdr_old, hdr_new) = self.patch_headers(false, false);
+        out.push_str(&hdr_old);
+        out.push_str(&hdr_new);
+
+        if !reverse {
+            let idx = del_line.old_lineno?.saturating_sub(1);
+            if idx >= self.old_lines_full.len() {
+                return None;
+            }
+            let ctx_start = idx.saturating_sub(3);
+            let ctx_end = (idx + 4).min(self.old_lines_full.len());
+            let count = (idx - ctx_start) + 1 + ctx_end.saturating_sub(idx + 1);
+            let start = ctx_start + 1;
+            out.push_str(&format!("@@ -{start},{count} +{start},{count} @@\n"));
+            for i in ctx_start..idx {
+                let eol = self
+                    .old_line_endings
+                    .get(i)
+                    .map(String::as_str)
+                    .unwrap_or("\n");
+                Self::push_patch_line(&mut out, ' ', &self.old_lines_full[i], eol);
+            }
+            Self::push_patch_line(&mut out, '-', &del_line.text, &del_line.eol_suffix);
+            Self::push_patch_line(&mut out, '+', &add_line.text, &add_line.eol_suffix);
+            for i in (idx + 1)..ctx_end {
+                let eol = self
+                    .old_line_endings
+                    .get(i)
+                    .map(String::as_str)
+                    .unwrap_or("\n");
+                Self::push_patch_line(&mut out, ' ', &self.old_lines_full[i], eol);
+            }
+        } else {
+            let idx = add_line.new_lineno?.saturating_sub(1);
+            if idx >= self.new_lines_full.len() {
+                return None;
+            }
+            let ctx_start = idx.saturating_sub(3);
+            let ctx_end = (idx + 4).min(self.new_lines_full.len());
+            let count = (idx - ctx_start) + 1 + ctx_end.saturating_sub(idx + 1);
+            let start = ctx_start + 1;
+            out.push_str(&format!("@@ -{start},{count} +{start},{count} @@\n"));
+            for i in ctx_start..idx {
+                let eol = self
+                    .new_line_endings
+                    .get(i)
+                    .map(String::as_str)
+                    .unwrap_or("\n");
+                Self::push_patch_line(&mut out, ' ', &self.new_lines_full[i], eol);
+            }
+            Self::push_patch_line(&mut out, '-', &del_line.text, &del_line.eol_suffix);
+            Self::push_patch_line(&mut out, '+', &add_line.text, &add_line.eol_suffix);
+            for i in (idx + 1)..ctx_end {
+                let eol = self
+                    .new_line_endings
+                    .get(i)
+                    .map(String::as_str)
+                    .unwrap_or("\n");
+                Self::push_patch_line(&mut out, ' ', &self.new_lines_full[i], eol);
+            }
+        }
+        Some(out)
+    }
+
+    /// Stage/unstage/discard a single row's change: if `line_index` belongs to a modified line pair
+    /// (`-old` -> `+new`), replaces the line in-place instead of duplicating or deleting the whole line;
+    /// otherwise applies the standalone addition or deletion.
+    pub fn build_smart_line_patch_with_direction(
+        &self,
+        hunk_index: usize,
+        line_index: usize,
+        reverse: bool,
+    ) -> Option<String> {
+        if let Some((del_idx, add_idx)) = self.find_paired_modification(hunk_index, line_index) {
+            self.build_modified_pair_patch_with_direction(hunk_index, del_idx, add_idx, reverse)
+        } else {
+            self.build_single_line_patch_with_direction(hunk_index, line_index, reverse)
+        }
+    }
 }
 
 // =============================================================================
@@ -3649,5 +3791,65 @@ mod tests {
                 "line 1\nline 2 updated\n"
             );
         }
+    }
+
+    #[test]
+    fn test_smart_line_patch_stages_and_unstages_line_modification_in_place() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let repo = dir.path();
+        let mut engine = init_repo(repo);
+        std::fs::write(
+            repo.join("mod.rs"),
+            "fn demo() {\n    let x = 1;\n    let y = 2;\n}\n",
+        )
+        .expect("write initial");
+        engine.run_git(repo, &["add", "mod.rs"]).expect("add");
+        engine.commit(repo, "init", false, false, false).expect("commit");
+
+        std::fs::write(
+            repo.join("mod.rs"),
+            "fn demo() {\n    let x = 10;\n    let y = 20;\n}\n",
+        )
+        .expect("write modified");
+
+        let old_txt = engine.run_git(repo, &["show", ":mod.rs"]).unwrap();
+        let new_txt = std::fs::read_to_string(repo.join("mod.rs")).unwrap();
+        let wt_doc = FileDiffDocument::compute("mod.rs", &old_txt, &new_txt, 3);
+
+        // Stage ONLY the first modified row (`let x = 1;` -> `let x = 10;`)
+        let add_x_idx = wt_doc.hunks[0]
+            .lines
+            .iter()
+            .position(|l| l.kind == DiffLineKind::Addition && l.text.contains("x = 10"))
+            .expect("find +x=10");
+        let stage_x_patch = wt_doc
+            .build_smart_line_patch_with_direction(0, add_x_idx, false)
+            .expect("smart stage patch");
+        engine
+            .apply_patch_to_index(repo, &stage_x_patch, false)
+            .expect("apply smart stage patch");
+
+        // Index must replace `let x = 1;` with `let x = 10;` in-place (never duplicating the line!)
+        let staged_txt = engine.run_git(repo, &["show", ":mod.rs"]).unwrap();
+        assert_eq!(staged_txt, "fn demo() {\n    let x = 10;\n    let y = 2;\n}\n");
+
+        // Unstage that modified row back to `let x = 1;`
+        let head_txt = engine.run_git(repo, &["show", "HEAD:mod.rs"]).unwrap();
+        let staged_doc = FileDiffDocument::compute("mod.rs", &head_txt, &staged_txt, 3);
+        let staged_add_idx = staged_doc.hunks[0]
+            .lines
+            .iter()
+            .position(|l| l.kind == DiffLineKind::Addition)
+            .expect("staged +x=10");
+        let unstage_x_patch = staged_doc
+            .build_smart_line_patch_with_direction(0, staged_add_idx, true)
+            .expect("smart unstage patch");
+        engine
+            .apply_patch_to_index(repo, &unstage_x_patch, true)
+            .expect("apply smart unstage patch");
+        assert_eq!(
+            engine.run_git(repo, &["show", ":mod.rs"]).unwrap(),
+            "fn demo() {\n    let x = 1;\n    let y = 2;\n}\n"
+        );
     }
 }

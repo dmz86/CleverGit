@@ -1308,6 +1308,9 @@ pub struct I18n {
     pub log_branch_current: &'static str,
     pub log_branch_all: &'static str,
     pub log_branch_filter_hint: &'static str,
+    pub diff_ctx_copy_selection: &'static str,
+    pub diff_ctx_copy_line: &'static str,
+    pub diff_ctx_select_all: &'static str,
 }
 
 pub static I18N_EN: I18n = I18n {
@@ -2434,6 +2437,9 @@ pub static I18N_EN: I18n = I18n {
     log_branch_current: "Current Branch",
     log_branch_all: "All Branches (--all)",
     log_branch_filter_hint: "Filter branches...",
+    diff_ctx_copy_selection: "Copy Selection (Ctrl+C)",
+    diff_ctx_copy_line: "Copy Line",
+    diff_ctx_select_all: "Select All in Pane (Ctrl+A)",
 };
 
 pub static I18N_IT: I18n = I18n {
@@ -3560,6 +3566,9 @@ pub static I18N_IT: I18n = I18n {
     log_branch_current: "Ramo Corrente",
     log_branch_all: "Tutti i Rami (--all)",
     log_branch_filter_hint: "Filtra rami...",
+    diff_ctx_copy_selection: "Copia Selezione (Ctrl+C)",
+    diff_ctx_copy_line: "Copia Riga",
+    diff_ctx_select_all: "Seleziona Tutto nel Pannello (Ctrl+A)",
 };
 
 pub static I18N_ES: I18n = I18n {
@@ -4686,6 +4695,9 @@ pub static I18N_ES: I18n = I18n {
     log_branch_current: "Rama Actual",
     log_branch_all: "Todas las Ramas (--all)",
     log_branch_filter_hint: "Filtrar ramas...",
+    diff_ctx_copy_selection: "Copiar Selección (Ctrl+C)",
+    diff_ctx_copy_line: "Copiar Línea",
+    diff_ctx_select_all: "Seleccionar Todo en el Panel (Ctrl+A)",
 };
 
 pub static I18N_FR: I18n = I18n {
@@ -5812,6 +5824,9 @@ pub static I18N_FR: I18n = I18n {
     log_branch_current: "Branche Actuelle",
     log_branch_all: "Toutes les Branches (--all)",
     log_branch_filter_hint: "Filtrer les branches...",
+    diff_ctx_copy_selection: "Copier la sélection (Ctrl+C)",
+    diff_ctx_copy_line: "Copier la ligne",
+    diff_ctx_select_all: "Tout sélectionner dans le panneau (Ctrl+A)",
 };
 
 pub static I18N_DE: I18n = I18n {
@@ -6938,6 +6953,9 @@ pub static I18N_DE: I18n = I18n {
     log_branch_current: "Aktueller Branch",
     log_branch_all: "Alle Branches (--all)",
     log_branch_filter_hint: "Branches filtern...",
+    diff_ctx_copy_selection: "Auswahl kopieren (Ctrl+C)",
+    diff_ctx_copy_line: "Zeile kopieren",
+    diff_ctx_select_all: "Alles im Bereich auswählen (Ctrl+A)",
 };
 
 pub static I18N_JA: I18n = I18n {
@@ -8064,6 +8082,9 @@ pub static I18N_JA: I18n = I18n {
     log_branch_current: "現在のブランチ",
     log_branch_all: "すべてのブランチ (--all)",
     log_branch_filter_hint: "ブランチを絞り込む...",
+    diff_ctx_copy_selection: "選択範囲をコピー (Ctrl+C)",
+    diff_ctx_copy_line: "行をコピー",
+    diff_ctx_select_all: "ペイン内をすべて選択 (Ctrl+A)",
 };
 
 impl I18n {
@@ -8201,6 +8222,9 @@ mod tests {
                 tr.log_branch_current,
                 tr.log_branch_all,
                 tr.log_branch_filter_hint,
+                tr.diff_ctx_copy_selection,
+                tr.diff_ctx_copy_line,
+                tr.diff_ctx_select_all,
             ] {
                 assert!(!val.trim().is_empty());
             }

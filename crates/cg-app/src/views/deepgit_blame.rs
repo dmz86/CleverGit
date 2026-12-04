@@ -53,6 +53,12 @@ impl CleverGitApp {
             Vec2::new(avail.width(), inspector_h),
         );
 
+        if CleverGitApp::pointer_pressed_in_rect(ctx, top_rect) {
+            self.focus_deepgit_blame(ctx);
+        } else if CleverGitApp::pointer_pressed_in_rect(ctx, bot_rect) {
+            self.clear_all_tile_list_focus();
+        }
+
         self.handle_deepgit_blame_keyboard_nav(ctx);
 
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(top_rect), |ui| {
@@ -68,14 +74,18 @@ impl CleverGitApp {
 
     fn handle_deepgit_blame_keyboard_nav(&mut self, ctx: &egui::Context) {
         let blame_len = self.selection.blame_entries.len();
-        if blame_len == 0 || ctx.wants_keyboard_input() {
+        if self.active_keyboard_owner() != crate::state::actions::ActiveKeyboardOwner::DeepGitBlame
+            || blame_len == 0
+            || ctx.wants_keyboard_input()
+            || ctx.memory(|m| m.any_popup_open())
+        {
             return;
         }
-        let (up, down, enter) = ctx.input(|i| {
+        let (up, down, enter) = ctx.input_mut(|i| {
             (
-                i.key_pressed(Key::ArrowUp),
-                i.key_pressed(Key::ArrowDown),
-                i.key_pressed(Key::Enter),
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
+                i.consume_key(egui::Modifiers::NONE, Key::Enter),
             )
         });
         if up {

@@ -14,6 +14,7 @@ use crate::syntax::{SyntaxLanguage, syntax_highlight_line_job_with_matches};
 use crate::theme::palette::transparent;
 use crate::theme::to_color32;
 use crate::widgets::diff_search::{DiffSearchMatch, find_match_byte_ranges};
+use crate::widgets::virtual_diff::SbsPatchAction;
 use crate::widgets::{apply_accessible_button, paint_focus_ring};
 use crate::worker::{LocalGitOp, MutationPostHint};
 
@@ -230,6 +231,12 @@ impl CleverGitApp {
             .unwrap_or(SyntaxLanguage::Auto);
         let mut pending_patch: Option<(String, bool, bool)> = None;
 
+        let avail_w = ui.available_width().max(160.0);
+        let markers = crate::widgets::diff_overview_bar::build_unified_overview_markers(
+            &self.caches.unified_diff_rows.rows,
+            self.selection.current_diff.as_ref(),
+        );
+        let palette_copy = self.palette.clone();
         let mut scroll_area = egui::ScrollArea::both()
             .id_salt("interactive_unified_diff_scroll")
             .max_height(max_height)
@@ -242,34 +249,144 @@ impl CleverGitApp {
             }
         }
 
-        scroll_area.show_rows(ui, 20.0, row_count, |ui, row_range| {
-            ui.set_min_width(max_line_w);
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for r_idx in row_range {
-                match self.caches.unified_diff_rows.rows[r_idx] {
-                    UnifiedDiffRow::HunkHeader { hunk_idx } => {
-                        ui.push_id(("unified_hunk_hdr", hunk_idx), |ui| {
-                            self.paint_unified_hunk_header(ui, hunk_idx, &mut pending_patch);
-                        });
+        crate::widgets::diff_overview_bar::with_diff_overview_bar(
+            ui,
+            "wt_unified_ov",
+            scroll_area,
+            avail_w,
+            max_height,
+            20.0,
+            row_count,
+            &markers,
+            &palette_copy,
+            |ui, sa| {
+                let out = sa.show_rows(ui, 20.0, row_count, |ui, row_range| {
+                    ui.set_min_width(max_line_w);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for r_idx in row_range {
+                        match self.caches.unified_diff_rows.rows[r_idx] {
+                            UnifiedDiffRow::HunkHeader { hunk_idx } => {
+                                ui.push_id(("unified_hunk_hdr", hunk_idx), |ui| {
+                                    self.paint_unified_hunk_header(
+                                        ui,
+                                        hunk_idx,
+                                        &mut pending_patch,
+                                    );
+                                });
+                            }
+                            UnifiedDiffRow::Line { hunk_idx, line_idx } => {
+                                self.paint_unified_diff_line(
+                                    ui,
+                                    r_idx,
+                                    hunk_idx,
+                                    line_idx,
+                                    dark,
+                                    editor_bg,
+                                    &font,
+                                    lang,
+                                    &mut pending_patch,
+                                );
+                            }
+                        }
                     }
-                    UnifiedDiffRow::Line { hunk_idx, line_idx } => {
-                        self.paint_unified_diff_line(
-                            ui,
-                            r_idx,
-                            hunk_idx,
-                            line_idx,
-                            dark,
-                            editor_bg,
-                            &font,
-                            lang,
-                            &mut pending_patch,
-                        );
-                    }
+                });
+                crate::widgets::diff_overview_bar::DiffScrollMetrics::from_output(&out)
+            },
+        );
+        let uni_pane_id = egui::Id::new("wt_unified_sel");
+        let rows_ref = &self.caches.unified_diff_rows.rows;
+        let diff_ref = self.selection.current_diff.as_ref();
+        crate::widgets::diff_text_selection::finalize_pane_selection_shortcuts(
+            &ctx,
+            uni_pane_id,
+            row_count,
+            |idx| match *rows_ref.get(idx)? {
+                UnifiedDiffRow::Line { hunk_idx, line_idx } => diff_ref?
+                    .hunks
+                    .get(hunk_idx)?
+                    .lines
+                    .get(line_idx)
+                    .map(|l| l.text.as_str()),
+                UnifiedDiffRow::HunkHeader { hunk_idx } => {
+                    diff_ref?.hunks.get(hunk_idx).map(|h| h.header.as_str())
                 }
-            }
-        });
+            },
+        );
 
         self.apply_unified_patch_action(&ctx, pending_patch);
+    }
+
+    pub(super) fn apply_sbs_patch_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: Option<SbsPatchAction>,
+        tr: &'static cg_core::I18n,
+    ) {
+        let Some(act) = action else {
+            return;
+        };
+        let Some(repo) = self.config.active_repo_path.clone() else {
+            return;
+        };
+        let (patch_opt, reverse_index, discard_wt, lbl) = match act {
+            SbsPatchAction::Hunk {
+                hunk_index,
+                reverse,
+                discard_wt,
+            } => (
+                self.selection
+                    .current_diff
+                    .as_ref()
+                    .and_then(|d| d.build_hunk_patch_with_direction(hunk_index, reverse || discard_wt)),
+                reverse,
+                discard_wt,
+                if reverse {
+                    tr.changes_unstage_hunk_btn
+                } else {
+                    tr.changes_stage_hunk_btn
+                },
+            ),
+            SbsPatchAction::SingleLine {
+                hunk_index,
+                line_idx_in_hunk,
+                reverse,
+                discard_wt,
+            } => (
+                self.selection.current_diff.as_ref().and_then(|d| {
+                    d.build_smart_line_patch_with_direction(
+                        hunk_index,
+                        line_idx_in_hunk,
+                        reverse || discard_wt,
+                    )
+                }),
+                reverse,
+                discard_wt,
+                if reverse {
+                    tr.changes_unstage_line
+                } else {
+                    tr.changes_stage_line
+                },
+            ),
+        };
+        let Some(patch) = patch_opt else {
+            return;
+        };
+        if discard_wt {
+            let path = self.selection.selected_file_path.clone().unwrap_or_default();
+            self.request_confirmation(PendingConfirmAction::DiscardPatch { repo, path, patch });
+        } else {
+            self.dispatch_local_git_action(
+                ctx,
+                LocalGitOp::ApplyPatchToIndex {
+                    repo,
+                    patch,
+                    reverse: reverse_index,
+                },
+                lbl,
+                lbl.to_string(),
+                MutationPostHint::None,
+            );
+        }
     }
 
     pub(crate) fn apply_unified_patch_action(
@@ -388,12 +505,12 @@ impl CleverGitApp {
         };
         let staged = self.selection.selected_file_staged;
         let patch_opt = if line.kind != DiffLineKind::Context {
-            diff_doc.build_single_line_patch_with_direction(hunk_idx, line_idx, staged)
+            diff_doc.build_smart_line_patch_with_direction(hunk_idx, line_idx, staged)
         } else {
             None
         };
         let discard_line_opt = if line.kind != DiffLineKind::Context && !staged {
-            diff_doc.build_single_line_patch_with_direction(hunk_idx, line_idx, true)
+            diff_doc.build_smart_line_patch_with_direction(hunk_idx, line_idx, true)
         } else {
             None
         };
@@ -439,68 +556,135 @@ impl CleverGitApp {
         egui::Frame::NONE.fill(bg).show(ui, |ui| {
             ui.set_min_height(20.0);
             ui.horizontal(|ui| {
-                let old_s = old_lineno
-                    .map(|n| format!("{n:>4}"))
-                    .unwrap_or_else(|| "    ".to_string());
-                let new_s = new_lineno
-                    .map(|n| format!("{n:>4}"))
-                    .unwrap_or_else(|| "    ".to_string());
-                ui.label(
-                    RichText::new(format!("{old_s} {new_s}"))
-                        .monospace()
-                        .size(11.5)
-                        .color(to_color32(self.palette.text_muted)),
+                self.paint_unified_line_gutter(
+                    ui,
+                    old_lineno,
+                    new_lineno,
+                    kind,
+                    staged,
+                    patch_opt,
+                    discard_line_opt,
+                    prefix,
+                    pfx_col,
+                    tr,
+                    pending_patch,
                 );
-                if kind != DiffLineKind::Context {
-                    let btn_lbl = if staged { "-L" } else { "+L" };
-                    let acc_lbl = if staged {
-                        tr.changes_unstage_line
-                    } else {
-                        tr.changes_stage_line
-                    };
-                    let line_btn = ui.small_button(btn_lbl);
-                    apply_accessible_button(&line_btn, acc_lbl, None, patch_opt.is_some());
-                    if line_btn.has_focus() {
-                        paint_focus_ring(ui, line_btn.rect, CornerRadius::same(3), &self.palette);
-                    }
-                    if line_btn.on_hover_text(acc_lbl).clicked() && let Some(p) = patch_opt {
-                        *pending_patch = Some((p, staged, false));
-                    }
-                    if !staged {
-                        let disc_btn = ui.small_button("xL");
-                        apply_accessible_button(&disc_btn, tr.changes_discard_line, None, discard_line_opt.is_some());
-                        if disc_btn.has_focus() {
-                            paint_focus_ring(ui, disc_btn.rect, CornerRadius::same(3), &self.palette);
-                        }
-                        if disc_btn.on_hover_text(tr.changes_discard_line).clicked()
-                            && let Some(p) = discard_line_opt
-                        {
-                            *pending_patch = Some((p, false, true));
-                        }
-                    }
-                } else {
-                    ui.add_space(if staged { 24.0 } else { 46.0 });
-                }
-                ui.label(
-                    RichText::new(prefix.to_string())
-                        .monospace()
-                        .strong()
-                        .size(12.0)
-                        .color(pfx_col),
+                let galley = ui.fonts(|f| f.layout_job((*job_arc).clone()));
+                let code_w = galley.size().x.max(ui.available_width().max(24.0));
+                let (code_rect, _) = ui.allocate_exact_size(Vec2::new(code_w, 20.0), Sense::hover());
+                let galley_pos = Pos2::new(
+                    code_rect.left(),
+                    code_rect.center().y - galley.size().y * 0.5,
                 );
-                let code_resp = ui.label((*job_arc).clone());
+                let pane_id = egui::Id::new("wt_unified_sel");
+                let (cell_resp, _) =
+                    crate::widgets::diff_text_selection::interact_and_paint_cell_selection(
+                        ui,
+                        &self.palette,
+                        pane_id,
+                        r_idx,
+                        code_rect,
+                        galley_pos,
+                        &galley,
+                        &text,
+                    );
+                let safe_clip = code_rect.intersect(ui.clip_rect());
+                let code_painter = ui.painter_at(safe_clip);
                 paint_indent_guides(
-                    &ui.painter_at(code_resp.rect.intersect(ui.clip_rect())),
-                    code_resp.rect.left(),
-                    code_resp.rect.top(),
-                    code_resp.rect.bottom(),
+                    &code_painter,
+                    code_rect.left(),
+                    code_rect.top(),
+                    code_rect.bottom(),
                     &text,
                     font.size * 0.60,
                     &self.palette,
                 );
+                code_painter.galley(galley_pos, galley, to_color32(self.palette.text_primary));
+                cell_resp.context_menu(|ui| {
+                    crate::widgets::diff_text_selection::render_pane_copy_menu_items(
+                        ui, pane_id, &text, tr,
+                    );
+                });
             });
         });
         let _ = transparent();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_unified_line_gutter(
+        &self,
+        ui: &mut egui::Ui,
+        old_lineno: Option<usize>,
+        new_lineno: Option<usize>,
+        kind: DiffLineKind,
+        staged: bool,
+        patch_opt: Option<String>,
+        discard_line_opt: Option<String>,
+        prefix: char,
+        pfx_col: Color32,
+        tr: &'static cg_core::I18n,
+        pending_patch: &mut Option<(String, bool, bool)>,
+    ) {
+        let old_s = old_lineno
+            .map(|n| format!("{n:>4}"))
+            .unwrap_or_else(|| "    ".to_string());
+        let new_s = new_lineno
+            .map(|n| format!("{n:>4}"))
+            .unwrap_or_else(|| "    ".to_string());
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("{old_s} {new_s}"))
+                    .monospace()
+                    .size(11.5)
+                    .color(to_color32(self.palette.text_muted)),
+            )
+            .selectable(false),
+        );
+        if kind != DiffLineKind::Context {
+            let btn_lbl = if staged { "-L" } else { "+L" };
+            let acc_lbl = if staged {
+                tr.changes_unstage_line
+            } else {
+                tr.changes_stage_line
+            };
+            let line_btn = ui.small_button(btn_lbl);
+            apply_accessible_button(&line_btn, acc_lbl, None, patch_opt.is_some());
+            if line_btn.has_focus() {
+                paint_focus_ring(ui, line_btn.rect, CornerRadius::same(3), &self.palette);
+            }
+            if line_btn.on_hover_text(acc_lbl).clicked() && let Some(p) = patch_opt {
+                *pending_patch = Some((p, staged, false));
+            }
+            if !staged {
+                let disc_btn = ui.small_button("xL");
+                apply_accessible_button(
+                    &disc_btn,
+                    tr.changes_discard_line,
+                    None,
+                    discard_line_opt.is_some(),
+                );
+                if disc_btn.has_focus() {
+                    paint_focus_ring(ui, disc_btn.rect, CornerRadius::same(3), &self.palette);
+                }
+                if disc_btn.on_hover_text(tr.changes_discard_line).clicked()
+                    && let Some(p) = discard_line_opt
+                {
+                    *pending_patch = Some((p, false, true));
+                }
+            }
+        } else {
+            ui.add_space(if staged { 24.0 } else { 46.0 });
+        }
+        ui.add(
+            egui::Label::new(
+                RichText::new(prefix.to_string())
+                    .monospace()
+                    .strong()
+                    .size(12.0)
+                    .color(pfx_col),
+            )
+            .selectable(false),
+        );
     }
 }
 

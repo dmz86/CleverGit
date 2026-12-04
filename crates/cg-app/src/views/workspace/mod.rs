@@ -92,7 +92,28 @@ impl CleverGitApp {
         ui: &mut egui::Ui,
         placements: &[(usize, usize, WorkspaceTile, Rect)],
     ) {
+        let ctx = ui.ctx().clone();
         for &(_r_idx, _c_idx, tile_kind, tile_rect) in placements {
+            if CleverGitApp::pointer_pressed_in_rect(&ctx, tile_rect) {
+                match tile_kind {
+                    WorkspaceTile::Files => {
+                        let st = self
+                            .selection
+                            .files_focus_staged
+                            .unwrap_or(self.selection.selected_file_staged);
+                        self.focus_files_table(&ctx, st);
+                    }
+                    WorkspaceTile::Changes | WorkspaceTile::Commit => {
+                        self.clear_all_tile_list_focus();
+                    }
+                    WorkspaceTile::Journal => {
+                        self.focus_journal(&ctx);
+                    }
+                    WorkspaceTile::CommitGraph => {
+                        self.focus_commit_graph(&ctx);
+                    }
+                }
+            }
             let mut tile_ui = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(tile_rect)

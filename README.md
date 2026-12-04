@@ -12,7 +12,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/rust-2024%20edition-orange.svg" alt="Rust 2024" />
-  <img src="https://img.shields.io/badge/version-2.3.0-emerald.svg" alt="Version 2.3.0" />
+  <img src="https://img.shields.io/badge/version-2.3.1-emerald.svg" alt="Version 2.3.1" />
   <img src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-informational.svg" alt="Platforms" />
 </p>
 
@@ -71,17 +71,17 @@ Download the latest release package for your platform from the [**Releases**](ht
 - **Debian / Ubuntu LTS (`.deb` for Ubuntu `20.04`, `22.04`, `24.04`, and `26.04` LTS)**:
   ```bash
   # Pick the .deb matching your Ubuntu LTS release (20.04, 22.04, 24.04, or 26.04)
-  sudo apt install ./clevergit_2.3.0_ubuntu24.04_amd64.deb
+  sudo apt install ./clevergit_2.3.1_ubuntu24.04_amd64.deb
   ```
 - **Universal Linux AppImage (`glibc >= 2.31`, Ubuntu `20.04+`)**:
   ```bash
-  chmod +x CleverGit-2.3.0-x86_64.AppImage
-  ./CleverGit-2.3.0-x86_64.AppImage
+  chmod +x CleverGit-2.3.1-x86_64.AppImage
+  ./CleverGit-2.3.1-x86_64.AppImage
   ```
 - **Linux Portable Archive (`.tar.gz`)**:
   ```bash
-  tar -xzf clevergit-v2.3.0-linux-x86_64.tar.gz
-  ./clevergit-v2.3.0-linux-x86_64/clevergit
+  tar -xzf clevergit-v2.3.1-linux-x86_64.tar.gz
+  ./clevergit-v2.3.1-linux-x86_64/clevergit
   ```
 - **Multi-LTS Matrix Builder / macOS `.dmg` / Windows Setup**: run `./scripts/build-ubuntu-lts.sh` to build and verify all 4 Ubuntu LTS packages, or see [`packaging/README.md`](packaging/README.md).
 

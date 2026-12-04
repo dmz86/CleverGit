@@ -496,12 +496,12 @@ impl CleverGitApp {
             if let Some(entry) = self.snapshot.files.iter().find(|f| f.path == path) {
                 if staged && !entry.is_staged() && entry.is_unstaged() {
                     staged = false;
-                    if !self.selection.commit_graph_focused {
+                    if self.selection.files_focus_staged.is_some() {
                         self.selection.files_focus_staged = Some(false);
                     }
                 } else if !staged && !entry.is_unstaged() && entry.is_staged() {
                     staged = true;
-                    if !self.selection.commit_graph_focused {
+                    if self.selection.files_focus_staged.is_some() {
                         self.selection.files_focus_staged = Some(true);
                     }
                 }

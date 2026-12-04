@@ -37,6 +37,12 @@ impl CleverGitApp {
             Vec2::new(right_w, avail.height()),
         );
 
+        if CleverGitApp::pointer_pressed_in_rect(&ctx, left_rect) {
+            self.focus_commit_graph(&ctx);
+        } else if CleverGitApp::pointer_pressed_in_rect(&ctx, right_rect) {
+            self.clear_all_tile_list_focus();
+        }
+
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(left_rect), |ui| {
             ui.set_clip_rect(left_rect);
             self.render_commit_graph_table(ui, left_rect.height());
@@ -57,14 +63,46 @@ impl CleverGitApp {
     }
 
     pub(super) fn render_log_commit_changed_files(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
-        _oid: &str,
+        oid: &str,
         tr: &'static I18n,
         select_commit_file_path: &mut Option<String>,
         compare_commit_file: &mut Option<(String, Option<String>)>,
     ) {
         let cfiles_len = self.selection.selected_commit_files.len();
+        let ctx = ui.ctx().clone();
+        if self.active_keyboard_owner()
+            == crate::state::actions::ActiveKeyboardOwner::CommitChangedFiles
+            && !ctx.wants_keyboard_input()
+            && !ctx.memory(|m| m.any_popup_open())
+            && cfiles_len > 0
+        {
+            let (up, down, enter) = ctx.input_mut(|i| {
+                (
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                )
+            });
+            let cur = self
+                .selection
+                .selected_commit_file_path
+                .as_deref()
+                .and_then(|p| self.selection.selected_commit_files.iter().position(|f| f.path == p))
+                .unwrap_or(0);
+            if up || down {
+                let next = if down {
+                    (cur + 1).min(cfiles_len - 1)
+                } else {
+                    cur.saturating_sub(1)
+                };
+                *select_commit_file_path = Some(self.selection.selected_commit_files[next].path.clone());
+            } else if enter && let Some(cf) = self.selection.selected_commit_files.get(cur) {
+                *compare_commit_file = Some((cf.path.clone(), cf.orig_path.clone()));
+            }
+        }
+        let _ = oid;
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(format!("{} ({cfiles_len})", tr.log_changed_files))
@@ -84,6 +122,7 @@ impl CleverGitApp {
             }
         });
 
+        let mut clicked_list = false;
         egui::ScrollArea::vertical()
             .id_salt("commit_changed_files_scroll")
             .max_height(130.0)
@@ -106,8 +145,10 @@ impl CleverGitApp {
                             .selectable_label(sel, RichText::new(&cf.path).monospace())
                             .on_hover_text(tr.changes_side_by_side);
                         if resp.double_clicked() {
+                            clicked_list = true;
                             *compare_commit_file = Some((cf.path.clone(), cf.orig_path.clone()));
                         } else if resp.clicked() {
+                            clicked_list = true;
                             *select_commit_file_path = Some(cf.path.clone());
                         }
                         ui.label(
@@ -119,6 +160,9 @@ impl CleverGitApp {
                     });
                 }
             });
+        if clicked_list {
+            self.focus_commit_changed_files(&ctx);
+        }
     }
 }
 

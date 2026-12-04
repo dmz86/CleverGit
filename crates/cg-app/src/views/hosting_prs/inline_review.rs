@@ -335,11 +335,14 @@ impl CleverGitApp {
                     .new_lineno
                     .map(|n| format!("{n:>4}"))
                     .unwrap_or_else(|| "    ".to_string());
-                ui.label(
-                    RichText::new(format!("{old_s} {new_s}"))
-                        .monospace()
-                        .size(11.0)
-                        .color(to_color32(self.palette.text_muted)),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{old_s} {new_s}"))
+                            .monospace()
+                            .size(11.0)
+                            .color(to_color32(self.palette.text_muted)),
+                    )
+                    .selectable(false),
                 );
                 if target_line > 0 {
                     if ui
@@ -360,13 +363,29 @@ impl CleverGitApp {
                 }
                 ui.add(
                     egui::Label::new(
-                        RichText::new(format!("{prefix}{}", row.text))
+                        RichText::new(prefix)
                             .monospace()
                             .size(11.5)
                             .color(text_col),
                     )
+                    .selectable(false),
+                );
+                let code_resp = ui.add(
+                    egui::Label::new(
+                        RichText::new(&row.text)
+                            .monospace()
+                            .size(11.5)
+                            .color(text_col),
+                    )
+                    .selectable(true)
                     .truncate(),
                 );
+                code_resp.context_menu(|ui| {
+                    if ui.button(tr.diff_ctx_copy_line).clicked() {
+                        ui.ctx().copy_text(row.text.clone());
+                        ui.close_menu();
+                    }
+                });
             });
         });
 

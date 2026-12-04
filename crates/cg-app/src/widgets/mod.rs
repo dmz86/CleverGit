@@ -1,7 +1,9 @@
 pub(crate) mod binary_preview;
 pub(crate) mod binary_preview_model;
 pub(crate) mod dag_canvas;
+pub(crate) mod diff_overview_bar;
 pub(crate) mod diff_search;
+pub(crate) mod diff_text_selection;
 pub(crate) mod file_table;
 pub(crate) mod image_diff;
 pub(crate) mod markdown;

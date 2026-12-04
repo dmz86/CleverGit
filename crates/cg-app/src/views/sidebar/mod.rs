@@ -76,6 +76,17 @@ impl CleverGitApp {
             Vec2::new(sidebar_rect.width(), bot_h),
         );
 
+        let sb_ctx = ui.ctx().clone();
+        if CleverGitApp::pointer_pressed_in_rect(&sb_ctx, top_rect) {
+            self.clear_all_tile_list_focus();
+        } else if CleverGitApp::pointer_pressed_in_rect(&sb_ctx, bot_rect) {
+            if self.layout_state.left_bottom_tab == LeftBottomTab::Branches {
+                self.focus_branch_tree(&sb_ctx, None);
+            } else {
+                self.clear_all_tile_list_focus();
+            }
+        }
+
         self.render_repositories_pane(ui, top_rect, tr);
 
         let dy = interact_and_paint_splitter(

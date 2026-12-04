@@ -1,11 +1,16 @@
 use cg_core::{I18n, ThemePalette};
-use cg_diff::{ConflictChoice, ThreeWayPaneProjection};
-use eframe::egui::{self, CornerRadius, FontFamily, FontId, Pos2, Rect, Sense, Vec2};
+use cg_diff::{ConflictChoice, ConflictLineStyle, ConflictPaneLine, ThreeWayPaneProjection};
+use eframe::egui::{
+    self, CornerRadius, FontFamily, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
+};
 
-use crate::theme::palette::{conflict_ribbon_border, conflict_ribbon_fill, conflict_ribbon_hover};
+use crate::theme::palette::{
+    conflict_ribbon_border, conflict_ribbon_fill, conflict_ribbon_hover, dock_header_bg,
+    panel_border_color,
+};
 use crate::theme::to_color32;
 use crate::widgets::dag_canvas::{RibbonSpan, RibbonStyle, paint_bezier_conflict_ribbon};
-use crate::widgets::{apply_accessible_button, paint_focus_ring};
+use crate::widgets::{apply_accessible_button, paint_clipped_text, paint_focus_ring};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_conflict_ribbons_and_buttons(
@@ -197,4 +202,155 @@ fn render_right_ribbon_gutter(
     if btn_resp.on_hover_text(tr.cs_take_right).clicked() {
         *pending_choice = Some((conflict_id, ConflictChoice::TakeTheirs));
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_conflict_block_borders(
+    ui: &egui::Ui,
+    lines: &[ConflictPaneLine],
+    idx: usize,
+    line: &ConflictPaneLine,
+    code_bg_r: Rect,
+    y_top: f32,
+    line_h: f32,
+    border_col: egui::Color32,
+) {
+    if !matches!(
+        line.style,
+        ConflictLineStyle::ConflictNormal
+            | ConflictLineStyle::ConflictWorkingMod
+            | ConflictLineStyle::ConflictMarker
+    ) {
+        return;
+    }
+    let prev_same = idx > 0
+        && lines
+            .get(idx - 1)
+            .map(|p| p.conflict_id == line.conflict_id)
+            .unwrap_or(false);
+    let next_same = lines
+        .get(idx + 1)
+        .map(|n| n.conflict_id == line.conflict_id)
+        .unwrap_or(false);
+    if !prev_same {
+        ui.painter().line_segment(
+            [Pos2::new(code_bg_r.left(), y_top), Pos2::new(code_bg_r.right(), y_top)],
+            Stroke::new(1.0, border_col),
+        );
+    }
+    if !next_same {
+        ui.painter().line_segment(
+            [
+                Pos2::new(code_bg_r.left(), y_top + line_h),
+                Pos2::new(code_bg_r.right(), y_top + line_h),
+            ],
+            Stroke::new(1.0, border_col),
+        );
+    }
+}
+
+pub(crate) type ConflictPaneRects = (
+    Option<Rect>,
+    Option<Rect>,
+    Option<Rect>,
+    Option<Rect>,
+    Option<Rect>,
+);
+
+pub(crate) fn compute_3way_rects(
+    vis_rect: Rect,
+    pane_w: f32,
+    gutter_w: f32,
+    vis_h: f32,
+    is_merge_below: bool,
+    show_left: bool,
+    show_right: bool,
+) -> ConflictPaneRects {
+    let mut x = vis_rect.left();
+    let lp = if show_left {
+        let r = Rect::from_min_size(Pos2::new(x, vis_rect.top()), Vec2::new(pane_w, vis_h));
+        x += pane_w;
+        Some(r)
+    } else {
+        None
+    };
+    let lc_g = if show_left {
+        let r = Rect::from_min_size(Pos2::new(x, vis_rect.top()), Vec2::new(gutter_w, vis_h));
+        x += gutter_w;
+        Some(r)
+    } else {
+        None
+    };
+    let cp = if is_merge_below {
+        None
+    } else {
+        let r = Rect::from_min_size(Pos2::new(x, vis_rect.top()), Vec2::new(pane_w, vis_h));
+        x += pane_w;
+        Some(r)
+    };
+    let cr_g = if !is_merge_below && show_right {
+        let r = Rect::from_min_size(Pos2::new(x, vis_rect.top()), Vec2::new(gutter_w, vis_h));
+        x += gutter_w;
+        Some(r)
+    } else {
+        None
+    };
+    let rp = if show_right {
+        let w = (vis_rect.right() - x).max(pane_w);
+        Some(Rect::from_min_size(Pos2::new(x, vis_rect.top()), Vec2::new(w, vis_h)))
+    } else {
+        None
+    };
+    (lp, lc_g, cp, cr_g, rp)
+}
+
+pub(crate) fn apply_horizontal_wheel_scroll(
+    ui: &egui::Ui,
+    rect: Rect,
+    h_scroll_x: &mut f32,
+    max_h_scroll: f32,
+) {
+    if max_h_scroll <= 0.5 {
+        return;
+    }
+    let delta_x = ui.input(|i| {
+        if i.pointer.hover_pos().is_some_and(|p| rect.contains(p)) {
+            let dx = i.smooth_scroll_delta.x;
+            let shift_dy = if i.modifiers.shift { i.smooth_scroll_delta.y } else { 0.0 };
+            dx + shift_dy
+        } else {
+            0.0
+        }
+    });
+    if delta_x.abs() > 0.01 {
+        *h_scroll_x = (*h_scroll_x - delta_x).clamp(0.0, max_h_scroll);
+    }
+}
+
+pub(crate) fn paint_conflict_header_box(
+    palette: &ThemePalette,
+    ui: &mut egui::Ui,
+    rect: Rect,
+    title: &str,
+    dot_col: egui::Color32,
+) {
+    ui.painter()
+        .rect_filled(rect, CornerRadius::ZERO, dock_header_bg(palette));
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::ZERO,
+        Stroke::new(1.0, panel_border_color(palette)),
+        StrokeKind::Inside,
+    );
+    ui.painter()
+        .circle_filled(Pos2::new(rect.left() + 10.0, rect.center().y), 3.5, dot_col);
+    paint_clipped_text(
+        ui,
+        rect.shrink2(Vec2::new(18.0, 2.0)),
+        Pos2::new(rect.left() + 18.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        title,
+        FontId::new(11.5, FontFamily::Proportional),
+        to_color32(palette.text_primary),
+    );
 }

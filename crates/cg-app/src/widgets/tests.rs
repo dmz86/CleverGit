@@ -157,6 +157,8 @@ fn test_virtual_diff_sbs_staged_polarity_and_line_actions() {
         let mut split = 0.5;
         let mut pending: Option<SbsPatchAction> = None;
         let opts = SbsLineRenderOptions {
+            row_index: 0,
+            selection_scope_id: egui::Id::new("test_sbs_scope"),
             selected_file_staged: staged,
             hunk_index: 0,
             is_first_in_group: true,

@@ -371,35 +371,79 @@ impl CleverGitApp {
             .stroke(Stroke::new(1.0, panel_border_color(&self.palette)))
             .inner_margin(egui::Margin::symmetric(8, 6))
             .show(ui, |ui| {
-                scroll_area.show_rows(ui, 20.0, row_count, |ui, row_range| {
-                    ui.set_min_width(max_line_w);
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    for r_idx in row_range {
-                        match self.caches.commit_diff_rows.rows[r_idx] {
-                            UnifiedDiffRow::HunkHeader { hunk_idx } => {
-                                if let Some(header) = self
-                                    .selection
-                                    .selected_commit_file_diff
-                                    .as_ref()
-                                    .and_then(|d| d.hunks.get(hunk_idx))
-                                    .map(|h| h.header.as_str())
-                                {
-                                    ui.label(
-                                        RichText::new(header)
-                                            .monospace()
-                                            .color(to_color32(self.palette.accent)),
-                                    );
+                let inner_w = ui.available_width().max(120.0);
+                let inner_h = ui.available_height().max(80.0);
+                let markers = crate::widgets::diff_overview_bar::build_unified_overview_markers(
+                    &self.caches.commit_diff_rows.rows,
+                    self.selection.selected_commit_file_diff.as_ref(),
+                );
+                let palette_copy = self.palette.clone();
+                crate::widgets::diff_overview_bar::with_diff_overview_bar(
+                    ui,
+                    "commit_diff_ov",
+                    scroll_area,
+                    inner_w,
+                    inner_h,
+                    20.0,
+                    row_count,
+                    &markers,
+                    &palette_copy,
+                    |ui, sa| {
+                        let out = sa.show_rows(ui, 20.0, row_count, |ui, row_range| {
+                            ui.set_min_width(max_line_w);
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            for r_idx in row_range {
+                                match self.caches.commit_diff_rows.rows[r_idx] {
+                                    UnifiedDiffRow::HunkHeader { hunk_idx } => {
+                                        if let Some(header) = self
+                                            .selection
+                                            .selected_commit_file_diff
+                                            .as_ref()
+                                            .and_then(|d| d.hunks.get(hunk_idx))
+                                            .map(|h| h.header.as_str())
+                                        {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(header)
+                                                        .monospace()
+                                                        .color(to_color32(self.palette.accent)),
+                                                )
+                                                .selectable(false),
+                                            );
+                                        }
+                                    }
+                                    UnifiedDiffRow::Line { hunk_idx, line_idx } => {
+                                        self.paint_commit_diff_line(
+                                            ui, r_idx, hunk_idx, line_idx, dark, &font, lang, tr,
+                                        );
+                                    }
                                 }
                             }
-                            UnifiedDiffRow::Line { hunk_idx, line_idx } => {
-                                self.paint_commit_diff_line(
-                                    ui, r_idx, hunk_idx, line_idx, dark, &font, lang,
-                                );
-                            }
-                        }
-                    }
-                });
+                        });
+                        crate::widgets::diff_overview_bar::DiffScrollMetrics::from_output(&out)
+                    },
+                );
             });
+        let commit_ctx = ui.ctx().clone();
+        let pane_id = egui::Id::new("commit_diff_sel");
+        let rows_ref = &self.caches.commit_diff_rows.rows;
+        let diff_ref = self.selection.selected_commit_file_diff.as_ref();
+        crate::widgets::diff_text_selection::finalize_pane_selection_shortcuts(
+            &commit_ctx,
+            pane_id,
+            row_count,
+            |idx| match *rows_ref.get(idx)? {
+                UnifiedDiffRow::Line { hunk_idx, line_idx } => diff_ref?
+                    .hunks
+                    .get(hunk_idx)?
+                    .lines
+                    .get(line_idx)
+                    .map(|l| l.text.as_str()),
+                UnifiedDiffRow::HunkHeader { hunk_idx } => {
+                    diff_ref?.hunks.get(hunk_idx).map(|h| h.header.as_str())
+                }
+            },
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -412,6 +456,7 @@ impl CleverGitApp {
         dark: bool,
         font: &FontId,
         lang: SyntaxLanguage,
+        tr: &'static I18n,
     ) {
         let Some(line) = self
             .selection
@@ -468,29 +513,62 @@ impl CleverGitApp {
                     .or(old_lineno)
                     .map(|n| format!("{n:>4}"))
                     .unwrap_or_else(|| "    ".to_string());
-                ui.label(
-                    RichText::new(lineno)
-                        .monospace()
-                        .size(11.0)
-                        .color(to_color32(self.palette.text_muted)),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(lineno)
+                            .monospace()
+                            .size(11.0)
+                            .color(to_color32(self.palette.text_muted)),
+                    )
+                    .selectable(false),
                 );
-                ui.label(
-                    RichText::new(pfx.to_string())
-                        .monospace()
-                        .strong()
-                        .size(12.0)
-                        .color(pfx_col),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(pfx.to_string())
+                            .monospace()
+                            .strong()
+                            .size(12.0)
+                            .color(pfx_col),
+                    )
+                    .selectable(false),
                 );
-                let code_resp = ui.label((*job_arc).clone());
+                let galley = ui.fonts(|f| f.layout_job((*job_arc).clone()));
+                let code_w = galley.size().x.max(ui.available_width().max(24.0));
+                let (code_rect, _) =
+                    ui.allocate_exact_size(egui::Vec2::new(code_w, 20.0), egui::Sense::hover());
+                let galley_pos = egui::Pos2::new(
+                    code_rect.left(),
+                    code_rect.center().y - galley.size().y * 0.5,
+                );
+                let pane_id = egui::Id::new("commit_diff_sel");
+                let (cell_resp, _) =
+                    crate::widgets::diff_text_selection::interact_and_paint_cell_selection(
+                        ui,
+                        &self.palette,
+                        pane_id,
+                        r_idx,
+                        code_rect,
+                        galley_pos,
+                        &galley,
+                        &text,
+                    );
+                let safe_clip = code_rect.intersect(ui.clip_rect());
+                let code_painter = ui.painter_at(safe_clip);
                 paint_indent_guides(
-                    &ui.painter_at(code_resp.rect.intersect(ui.clip_rect())),
-                    code_resp.rect.left(),
-                    code_resp.rect.top(),
-                    code_resp.rect.bottom(),
+                    &code_painter,
+                    code_rect.left(),
+                    code_rect.top(),
+                    code_rect.bottom(),
                     &text,
                     font.size * 0.60,
                     &self.palette,
                 );
+                code_painter.galley(galley_pos, galley, to_color32(self.palette.text_primary));
+                cell_resp.context_menu(|ui| {
+                    crate::widgets::diff_text_selection::render_pane_copy_menu_items(
+                        ui, pane_id, &text, tr,
+                    );
+                });
             });
         });
     }

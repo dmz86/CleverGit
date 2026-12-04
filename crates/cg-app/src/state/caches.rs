@@ -159,22 +159,50 @@ impl CgUiCaches {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn paint_syntax_highlighted_line_for_lang_cached(
+    pub(crate) fn paint_selectable_syntax_line_cached(
         &mut self,
         ui: &mut egui::Ui,
+        pane_id: egui::Id,
+        row_idx: usize,
+        interact_rect: egui::Rect,
         clip_rect: egui::Rect,
         left_center_pos: egui::Pos2,
         line: &str,
         line_idx: usize,
         lang: SyntaxLanguage,
         font: FontId,
+        fg_override: Option<egui::Color32>,
+        emphasis_hash: u64,
         palette: &ThemePalette,
+        tr: &'static cg_core::I18n,
         build_job: impl FnOnce() -> LayoutJob,
-    ) {
+    ) -> bool {
         let safe_clip = clip_rect.intersect(ui.clip_rect());
         if safe_clip.width() <= 2.0 || safe_clip.height() <= 2.0 {
-            return;
+            return false;
         }
+        let job = self.syntax_jobs.get_or_build_for_lang(
+            line,
+            line_idx,
+            lang,
+            palette.dark_mode,
+            &font,
+            emphasis_hash,
+            build_job,
+        );
+        let galley = ui.fonts(|f| f.layout_job((*job).clone()));
+        let galley_pos = egui::Pos2::new(left_center_pos.x, left_center_pos.y - galley.size().y * 0.5);
+        let (resp, was_plain_click) =
+            crate::widgets::diff_text_selection::interact_and_paint_cell_selection(
+                ui,
+                palette,
+                pane_id,
+                row_idx,
+                interact_rect,
+                galley_pos,
+                &galley,
+                line,
+            );
         let painter = ui.painter_at(safe_clip);
         paint_indent_guides(
             &painter,
@@ -185,21 +213,16 @@ impl CgUiCaches {
             font.size * 0.60,
             palette,
         );
-        let job = self.syntax_jobs.get_or_build_for_lang(
-            line,
-            line_idx,
-            lang,
-            palette.dark_mode,
-            &font,
-            0,
-            build_job,
-        );
-        let galley = ui.fonts(|f| f.layout_job((*job).clone()));
-        let y = left_center_pos.y - galley.size().y * 0.5;
         painter.galley(
-            egui::Pos2::new(left_center_pos.x, y),
+            galley_pos,
             galley,
-            to_color32(palette.text_primary),
+            fg_override.unwrap_or_else(|| to_color32(palette.text_primary)),
         );
+        resp.context_menu(|ui| {
+            crate::widgets::diff_text_selection::render_pane_copy_menu_items(
+                ui, pane_id, line, tr,
+            );
+        });
+        was_plain_click
     }
 }

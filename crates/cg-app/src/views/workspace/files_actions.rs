@@ -17,8 +17,7 @@ impl CleverGitApp {
         match act {
             FileTableAction::Select(path) => {
                 let eff_staged = self.effective_staged_for_path(&path, is_staged_table);
-                self.selection.files_focus_staged = Some(is_staged_table);
-                self.selection.commit_graph_focused = false;
+                self.focus_files_table(ctx, is_staged_table);
                 self.selection.selected_file_paths.clear();
                 self.selection.selected_file_paths.insert(path.clone());
                 self.selection.selected_file_anchor = Some((is_staged_table, path.clone()));

@@ -353,10 +353,12 @@ impl CleverGitApp {
     }
 
     fn handle_files_keyboard_nav(&mut self, ctx: &egui::Context) {
-        let Some(focus_staged) = self.selection.files_focus_staged else {
+        let crate::state::actions::ActiveKeyboardOwner::Files(focus_staged) =
+            self.active_keyboard_owner()
+        else {
             return;
         };
-        if ctx.wants_keyboard_input() {
+        if ctx.wants_keyboard_input() || ctx.memory(|m| m.any_popup_open()) {
             return;
         }
         let is_split = self.config.file_filter.split_staged_table;
@@ -374,16 +376,22 @@ impl CleverGitApp {
             return;
         }
 
-        let (up, down, shift, space, enter, delete_key, select_all) = ctx.input(|i| {
-            let primary = i.modifiers.ctrl || i.modifiers.command;
+        let (up, down, shift, space, enter, delete_key, select_all) = ctx.input_mut(|i| {
+            let shift = i.modifiers.shift;
+            let arrow_mods = if shift {
+                egui::Modifiers::SHIFT
+            } else {
+                egui::Modifiers::NONE
+            };
             (
-                i.key_pressed(Key::ArrowUp),
-                i.key_pressed(Key::ArrowDown),
-                i.modifiers.shift,
-                i.key_pressed(Key::Space),
-                i.key_pressed(Key::Enter),
-                i.key_pressed(Key::Delete),
-                primary && i.key_pressed(Key::A),
+                i.consume_key(arrow_mods, Key::ArrowUp),
+                i.consume_key(arrow_mods, Key::ArrowDown),
+                shift,
+                i.consume_key(egui::Modifiers::NONE, Key::Space),
+                i.consume_key(egui::Modifiers::NONE, Key::Enter),
+                i.consume_key(egui::Modifiers::NONE, Key::Delete),
+                i.consume_key(egui::Modifiers::COMMAND, Key::A)
+                    || i.consume_key(egui::Modifiers::CTRL, Key::A),
             )
         });
 
@@ -694,8 +702,7 @@ impl CleverGitApp {
         shift: bool,
     ) {
         let eff_staged = self.effective_staged_for_path(path, is_staged_table);
-        self.selection.files_focus_staged = Some(is_staged_table);
-        self.selection.commit_graph_focused = false;
+        self.focus_files_table(ctx, is_staged_table);
         if shift
             && let Some((anchor_staged, ref anchor_path)) = self.selection.selected_file_anchor
             && anchor_staged == is_staged_table

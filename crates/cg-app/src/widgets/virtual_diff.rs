@@ -5,6 +5,9 @@ use eframe::egui::{
     Vec2, epaint::CubicBezierShape,
 };
 
+use super::diff_text_selection::{
+    interact_and_paint_cell_selection, render_pane_copy_menu_items,
+};
 use super::virtual_diff_text::{build_sbs_cell_job, hash_search_matches};
 use crate::state::caches::{SyntaxLayoutJobCache, hash_sbs_segments};
 use crate::syntax::SyntaxLanguage;
@@ -35,6 +38,8 @@ pub(crate) enum SbsPatchAction {
 #[derive(Debug, Clone, Copy)]
 #[allow(dead_code)]
 pub(crate) struct SbsLineRenderOptions<'a> {
+    pub(crate) row_index: usize,
+    pub(crate) selection_scope_id: egui::Id,
     pub(crate) selected_file_staged: bool,
     pub(crate) hunk_index: usize,
     pub(crate) is_first_in_group: bool,
@@ -469,7 +474,6 @@ fn paint_sbs_cell(
             ui,
             palette,
             action_rect,
-            code_rect,
             is_right_side,
             opts.hunk_index,
             c.line_idx_in_hunk,
@@ -478,6 +482,9 @@ fn paint_sbs_cell(
         );
     }
 
+    let pane_id = opts
+        .selection_scope_id
+        .with(if is_right_side { "right" } else { "left" });
     paint_sbs_cell_text(
         ui,
         palette,
@@ -485,9 +492,10 @@ fn paint_sbs_cell(
         code_rect,
         c,
         emphasized_token_bg,
-        opts.h_scroll_x,
-        opts.lang,
+        pane_id,
+        opts,
         search_matches,
+        pending_action,
     );
 }
 
@@ -496,7 +504,6 @@ fn paint_sbs_cell_line_action(
     ui: &mut egui::Ui,
     palette: &ThemePalette,
     action_rect: Rect,
-    code_rect: Rect,
     is_right_side: bool,
     hunk_index: usize,
     line_idx_in_hunk: usize,
@@ -506,8 +513,13 @@ fn paint_sbs_cell_line_action(
     let pill_rect = action_rect.shrink2(Vec2::new(1.5, 2.0));
     let btn_resp = ui.interact(
         pill_rect,
-        ui.id()
-            .with(("sbs_line_act", is_right_side, hunk_index, line_idx_in_hunk, action_rect.top() as i32)),
+        ui.id().with((
+            "sbs_line_act",
+            is_right_side,
+            hunk_index,
+            line_idx_in_hunk,
+            action_rect.top() as i32,
+        )),
         Sense::click(),
     );
     let tr = crate::app::active_i18n(ui.ctx());
@@ -556,50 +568,6 @@ fn paint_sbs_cell_line_action(
             discard_wt: false,
         });
     }
-
-    let row_ctx_resp = ui.interact(
-        code_rect,
-        ui.id().with((
-            "sbs_line_ctx",
-            is_right_side,
-            hunk_index,
-            line_idx_in_hunk,
-            code_rect.top() as i32,
-        )),
-        Sense::click(),
-    );
-    row_ctx_resp.context_menu(|ui| {
-        if selected_file_staged {
-            if ui.button(format!("{} (-L)", tr.changes_unstage_line)).clicked() {
-                ui.close_menu();
-                *pending_action = Some(SbsPatchAction::SingleLine {
-                    hunk_index,
-                    line_idx_in_hunk,
-                    reverse: true,
-                    discard_wt: false,
-                });
-            }
-        } else {
-            if ui.button(format!("{} (+L)", tr.changes_stage_line)).clicked() {
-                ui.close_menu();
-                *pending_action = Some(SbsPatchAction::SingleLine {
-                    hunk_index,
-                    line_idx_in_hunk,
-                    reverse: false,
-                    discard_wt: false,
-                });
-            }
-            if ui.button(tr.changes_discard_line).clicked() {
-                ui.close_menu();
-                *pending_action = Some(SbsPatchAction::SingleLine {
-                    hunk_index,
-                    line_idx_in_hunk,
-                    reverse: false,
-                    discard_wt: true,
-                });
-            }
-        }
-    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -610,17 +578,59 @@ fn paint_sbs_cell_text(
     code_rect: Rect,
     cell: &SideBySideCell,
     emphasized_token_bg: Color32,
-    h_scroll_x: f32,
-    lang: SyntaxLanguage,
+    pane_id: egui::Id,
+    opts: &SbsLineRenderOptions<'_>,
     search_matches: &[(usize, usize, bool)],
+    pending_action: &mut Option<SbsPatchAction>,
 ) {
     let safe_code_clip = code_rect.intersect(ui.clip_rect());
     if safe_code_clip.width() <= 2.0 {
         return;
     }
-    let code_painter = ui.painter_at(safe_code_clip);
     let font = FontId::new(12.0, FontFamily::Monospace);
-    let text_x = code_rect.left() + 6.0 - h_scroll_x;
+    let text_x = code_rect.left() + 6.0 - opts.h_scroll_x;
+    let fg = to_color32(palette.text_primary);
+    let is_changed = cell.kind != DiffLineKind::Context;
+    let emp_hash = hash_sbs_segments(&cell.segments)
+        ^ ((is_changed as u64) << 63)
+        ^ ((opts.lang as u64) << 52)
+        ^ hash_search_matches(search_matches)
+        ^ (emphasized_token_bg.r() as u64)
+        ^ ((emphasized_token_bg.g() as u64) << 8);
+    let job_arc = syntax_jobs.get_or_build_for_lang(
+        &cell.text,
+        cell.lineno,
+        opts.lang,
+        palette.dark_mode,
+        &font,
+        emp_hash,
+        || {
+            build_sbs_cell_job(
+                palette,
+                &font,
+                cell,
+                opts.lang,
+                is_changed,
+                emphasized_token_bg,
+                fg,
+                search_matches,
+            )
+        },
+    );
+    let galley = ui.fonts(|f| f.layout_job((*job_arc).clone()));
+    let galley_pos = Pos2::new(text_x, code_rect.top() + 2.0);
+    let (cell_resp, _) = interact_and_paint_cell_selection(
+        ui,
+        palette,
+        pane_id,
+        opts.row_index,
+        code_rect,
+        galley_pos,
+        &galley,
+        &cell.text,
+    );
+
+    let code_painter = ui.painter_at(safe_code_clip);
     paint_indent_guides(
         &code_painter,
         text_x,
@@ -630,35 +640,49 @@ fn paint_sbs_cell_text(
         font.size * 0.60,
         palette,
     );
+    code_painter.galley(galley_pos, galley, fg);
 
-    let fg = to_color32(palette.text_primary);
-    let is_changed = cell.kind != DiffLineKind::Context;
-    let emp_hash = hash_sbs_segments(&cell.segments)
-        ^ ((is_changed as u64) << 63)
-        ^ ((lang as u64) << 52)
-        ^ hash_search_matches(search_matches)
-        ^ (emphasized_token_bg.r() as u64)
-        ^ ((emphasized_token_bg.g() as u64) << 8);
-    let job_arc = syntax_jobs.get_or_build_for_lang(
-        &cell.text,
-        cell.lineno,
-        lang,
-        palette.dark_mode,
-        &font,
-        emp_hash,
-        || {
-            build_sbs_cell_job(
-                palette,
-                &font,
-                cell,
-                lang,
-                is_changed,
-                emphasized_token_bg,
-                fg,
-                search_matches,
-            )
-        },
-    );
-    let galley = ui.fonts(|f| f.layout_job((*job_arc).clone()));
-    code_painter.galley(Pos2::new(text_x, code_rect.top() + 2.0), galley, fg);
+    let tr = crate::app::active_i18n(ui.ctx());
+    cell_resp.context_menu(|ui| {
+        render_pane_copy_menu_items(ui, pane_id, &cell.text, tr);
+        if opts.enable_line_actions && is_changed {
+            ui.separator();
+            if opts.selected_file_staged {
+                if ui
+                    .button(format!("{} (-L)", tr.changes_unstage_line))
+                    .clicked()
+                {
+                    ui.close_menu();
+                    *pending_action = Some(SbsPatchAction::SingleLine {
+                        hunk_index: opts.hunk_index,
+                        line_idx_in_hunk: cell.line_idx_in_hunk,
+                        reverse: true,
+                        discard_wt: false,
+                    });
+                }
+            } else {
+                if ui
+                    .button(format!("{} (+L)", tr.changes_stage_line))
+                    .clicked()
+                {
+                    ui.close_menu();
+                    *pending_action = Some(SbsPatchAction::SingleLine {
+                        hunk_index: opts.hunk_index,
+                        line_idx_in_hunk: cell.line_idx_in_hunk,
+                        reverse: false,
+                        discard_wt: false,
+                    });
+                }
+                if ui.button(tr.changes_discard_line).clicked() {
+                    ui.close_menu();
+                    *pending_action = Some(SbsPatchAction::SingleLine {
+                        hunk_index: opts.hunk_index,
+                        line_idx_in_hunk: cell.line_idx_in_hunk,
+                        reverse: false,
+                        discard_wt: true,
+                    });
+                }
+            }
+        }
+    });
 }

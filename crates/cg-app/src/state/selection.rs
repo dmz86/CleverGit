@@ -62,6 +62,9 @@ pub(crate) struct SelectionState {
     // Log / Graph & Commit Inspector State
     pub(crate) log_search_query: String,
     pub(crate) commit_graph_focused: bool,
+    pub(crate) journal_focused: bool,
+    pub(crate) commit_files_focused: bool,
+    pub(crate) deepgit_blame_focused: bool,
     pub(crate) log_split_ratio: f32,
     pub(crate) log_scroll_to_selected: bool,
     pub(crate) commit_details_loading: bool,
@@ -136,6 +139,9 @@ impl Default for SelectionState {
             agy_models_rx: None,
             log_search_query: String::new(),
             commit_graph_focused: false,
+            journal_focused: false,
+            commit_files_focused: false,
+            deepgit_blame_focused: false,
             log_split_ratio: 0.48,
             log_scroll_to_selected: false,
             commit_details_loading: false,
@@ -244,6 +250,9 @@ impl SelectionState {
         self.commit_ergonomics_rx = None;
         self.ai_compose_error = None;
         self.commit_graph_focused = false;
+        self.journal_focused = false;
+        self.commit_files_focused = false;
+        self.deepgit_blame_focused = false;
         self.log_scroll_to_selected = false;
         self.commit_details_loading = false;
         self.selected_commit_from_deepgit = false;

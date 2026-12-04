@@ -55,6 +55,7 @@ pub(crate) struct FileCompareModalState {
     pub(crate) expanded_blocks: HashSet<usize>,
     pub(crate) generation: u64,
     pub(crate) rx: Option<mpsc::Receiver<FileCompareLoadResult>>,
+    pub(crate) search: crate::widgets::diff_search::DiffSearchState,
 }
 
 impl Default for FileCompareModalState {
@@ -78,6 +79,7 @@ impl Default for FileCompareModalState {
             expanded_blocks: HashSet::new(),
             generation: 0,
             rx: None,
+            search: crate::widgets::diff_search::DiffSearchState::default(),
         }
     }
 }
@@ -281,10 +283,30 @@ impl CleverGitApp {
             .with_min_inner_size([680.0, 400.0]);
 
         ctx.show_viewport_immediate(viewport_id, builder, |vp_ctx, class| {
+            if vp_ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::COMMAND, Key::F)
+                    || i.consume_key(egui::Modifiers::CTRL, Key::F)
+            }) {
+                self.modals.file_compare.search.open_and_focus();
+            }
             let close_req = vp_ctx.input(|i| i.viewport().close_requested());
-            let esc_close = !vp_ctx.memory(|m| m.any_popup_open())
-                && vp_ctx.input(|i| i.key_pressed(Key::Escape));
-            if close_req || esc_close {
+            if !vp_ctx.wants_keyboard_input()
+                && self.modals.file_compare.search.open
+                && vp_ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+            {
+                self.modals.file_compare.search.close();
+            } else {
+                let esc_close = !vp_ctx.memory(|m| m.any_popup_open())
+                    && !vp_ctx.wants_keyboard_input()
+                    && !crate::widgets::diff_text_selection::has_any_diff_selection(vp_ctx)
+                    && vp_ctx.input(|i| i.key_pressed(Key::Escape));
+                if close_req || esc_close {
+                    self.modals.file_compare.open = false;
+                    vp_ctx.data_mut(|d| d.remove::<u64>(open_seq_id));
+                    return;
+                }
+            }
+            if close_req {
                 self.modals.file_compare.open = false;
                 vp_ctx.data_mut(|d| d.remove::<u64>(open_seq_id));
                 return;
@@ -352,48 +374,21 @@ impl CleverGitApp {
         let mut toggle_compact = false;
         let mut close_now = false;
 
+        let (adds, dels) = self.modals.file_compare.doc.as_ref().map_or((0, 0), |d| (d.additions, d.deletions));
         ui.horizontal(|ui| {
-            let (adds, dels) = self
-                .modals
-                .file_compare
-                .doc
-                .as_ref()
-                .map(|d| (d.additions, d.deletions))
-                .unwrap_or((0, 0));
-            ui.label(
-                RichText::new(&self.modals.file_compare.title_path)
-                    .monospace()
-                    .strong()
-                    .size(12.0),
-            );
-            ui.label(
-                RichText::new(format!("+{adds}"))
-                    .monospace()
-                    .size(11.5)
-                    .color(to_color32(self.palette.diff_add_fg)),
-            );
-            ui.label(
-                RichText::new(format!("-{dels}"))
-                    .monospace()
-                    .size(11.5)
-                    .color(to_color32(self.palette.diff_del_fg)),
-            );
+            ui.label(RichText::new(&self.modals.file_compare.title_path).monospace().strong().size(12.0));
+            ui.label(RichText::new(format!("+{adds}")).monospace().size(11.5).color(to_color32(self.palette.diff_add_fg)));
+            ui.label(RichText::new(format!("-{dels}")).monospace().size(11.5).color(to_color32(self.palette.diff_del_fg)));
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button(tr.btn_close).clicked() {
                     close_now = true;
                 }
-                if ui
-                    .selectable_label(self.modals.file_compare.ignore_ws, tr.changes_ignore_ws)
-                    .clicked()
-                {
+                if ui.selectable_label(self.modals.file_compare.ignore_ws, tr.changes_ignore_ws).clicked() {
                     self.modals.file_compare.ignore_ws = !self.modals.file_compare.ignore_ws;
                     reload_ws = true;
                 }
-                if ui
-                    .selectable_label(self.modals.file_compare.compact, tr.changes_compact)
-                    .clicked()
-                {
+                if ui.selectable_label(self.modals.file_compare.compact, tr.changes_compact).clicked() {
                     self.modals.file_compare.compact = !self.modals.file_compare.compact;
                     toggle_compact = true;
                 }
@@ -418,8 +413,9 @@ impl CleverGitApp {
 
     fn render_file_compare_column_headers(&self, ui: &mut egui::Ui) {
         let total_w = ui.available_width().max(200.0);
+        let content_w = (total_w - crate::widgets::diff_overview_bar::DIFF_OVERVIEW_BAR_W).max(160.0);
         let gutter_w = 38.0;
-        let usable_w = (total_w - gutter_w).max(160.0);
+        let usable_w = (content_w - gutter_w).max(160.0);
         let ratio = self.modals.file_compare.split_ratio.clamp(0.20, 0.80);
         let left_w = (usable_w * ratio).max(80.0);
         let right_w = (usable_w - left_w).max(80.0);
@@ -460,18 +456,18 @@ impl CleverGitApp {
         );
     }
 
-    fn render_file_compare_body(&mut self, ui: &mut egui::Ui, tr: &'static I18n) {
+    fn render_file_compare_early_state(&mut self, ui: &mut egui::Ui, tr: &'static I18n) -> bool {
         if self.modals.file_compare.loading {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(30));
             ui.centered_and_justified(|ui| {
                 ui.label(tr.job_loading_diff);
             });
-            return;
+            return true;
         }
         if let Some(err) = self.modals.file_compare.error.clone() {
             ui.label(RichText::new(err).color(to_color32(self.palette.accent_rose)));
-            return;
+            return true;
         }
         if let Some(meta) = self.modals.file_compare.meta.clone() {
             if meta.any_binary() {
@@ -491,7 +487,7 @@ impl CleverGitApp {
                         tr.diff_binary_title, meta.old_byte_len, meta.new_byte_len
                     ));
                 }
-                return;
+                return true;
             }
             if crate::widgets::binary_preview::render_svg_preview_or_fallthrough(
                 ui,
@@ -503,19 +499,34 @@ impl CleverGitApp {
                 &self.palette,
                 tr,
             ) {
-                return;
+                return true;
             }
         }
+        false
+    }
 
-        let Some(doc_hunks_empty) = self
-            .modals
-            .file_compare
-            .doc
-            .as_ref()
-            .map(|d| d.hunks.is_empty())
-        else {
+    fn render_file_compare_body(&mut self, ui: &mut egui::Ui, tr: &'static I18n) {
+        if self.render_file_compare_early_state(ui, tr) {
+            return;
+        }
+        let Some(doc_hunks_empty) = self.modals.file_compare.doc.as_ref().map(|d| d.hunks.is_empty()) else {
             return;
         };
+
+        if self.modals.file_compare.search.open {
+            let _ = crate::widgets::diff_search::render_diff_search_bar(
+                ui,
+                &mut self.modals.file_compare.search,
+                &self.palette,
+                tr,
+            );
+        }
+        crate::widgets::diff_search::sync_sbs_search_matches(
+            &mut self.modals.file_compare.search,
+            self.modals.file_compare.generation,
+            &self.modals.file_compare.sbs_rows,
+            self.modals.file_compare.doc.as_ref().map(|d| d.new_lines_full.as_slice()),
+        );
 
         let body_h = (ui.available_height() - 16.0).max(120.0);
         let lang = SyntaxLanguage::from_path(&self.modals.file_compare.title_path);
@@ -525,10 +536,18 @@ impl CleverGitApp {
             .fill(to_color32(self.palette.bg_code))
             .stroke(Stroke::new(1.0, panel_border_color(&self.palette)))
             .show(ui, |ui| {
-                let scroll_area = egui::ScrollArea::vertical()
+                let frame_w = ui.available_width().max(200.0);
+                let mut scroll_area = egui::ScrollArea::vertical()
                     .id_salt("cg_file_compare_sbs_scroll")
                     .max_height(body_h)
                     .auto_shrink([false, false]);
+                if self.modals.file_compare.search.scroll_to_active {
+                    self.modals.file_compare.search.scroll_to_active = false;
+                    if let Some(m) = self.modals.file_compare.search.active_match() {
+                        let y = ((m.row_idx as f32) * 19.0 - body_h * 0.35).max(0.0);
+                        scroll_area = scroll_area.vertical_scroll_offset(y);
+                    }
+                }
                 if doc_hunks_empty {
                     let raw_lines = self
                         .modals
@@ -537,12 +556,21 @@ impl CleverGitApp {
                         .as_ref()
                         .map(|d| d.new_lines_full.clone())
                         .unwrap_or_default();
-                    self.render_file_compare_unchanged_rows(ui, scroll_area, &raw_lines, lang);
+                    self.render_file_compare_unchanged_rows(
+                        ui,
+                        scroll_area,
+                        frame_w,
+                        body_h,
+                        &raw_lines,
+                        lang,
+                    );
                 } else {
                     let sbs_rows = Arc::clone(&self.modals.file_compare.sbs_rows);
                     self.render_file_compare_sbs_rows(
                         ui,
                         scroll_area,
+                        frame_w,
+                        body_h,
                         &sbs_rows,
                         lang,
                         tr,
@@ -550,6 +578,17 @@ impl CleverGitApp {
                     );
                 }
             });
+        let fc_ctx = ui.ctx().clone();
+        crate::widgets::diff_text_selection::finalize_sbs_selection_shortcuts(
+            &fc_ctx,
+            egui::Id::new("fc_sbs_sel"),
+            &self.modals.file_compare.sbs_rows,
+            self.modals
+                .file_compare
+                .doc
+                .as_ref()
+                .map(|d| d.new_lines_full.as_slice()),
+        );
 
         if let Some(bid) = toggle_block {
             if !self.modals.file_compare.expanded_blocks.remove(&bid) {
@@ -578,99 +617,42 @@ impl CleverGitApp {
         &mut self,
         ui: &mut egui::Ui,
         scroll_area: egui::ScrollArea,
+        frame_w: f32,
+        body_h: f32,
         raw_lines: &[String],
         lang: SyntaxLanguage,
     ) {
         let mut dummy_act = None;
-        scroll_area.show_rows(ui, 19.0, raw_lines.len(), |ui, row_range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for idx in row_range {
-                let cell = SideBySideCell {
-                    lineno: idx + 1,
-                    text: raw_lines[idx].clone(),
-                    kind: DiffLineKind::Context,
-                    segments: vec![(raw_lines[idx].clone(), false)],
-                    line_idx_in_hunk: 0,
-                    moved_group_id: None,
-                };
-                let opts = SbsLineRenderOptions {
-                    selected_file_staged: false,
-                    hunk_index: 0,
-                    is_first_in_group: false,
-                    is_modified_pair: false,
-                    h_scroll_x: self.modals.file_compare.h_scroll_x,
-                    lang,
-                    left_search_matches: &[],
-                    right_search_matches: &[],
-                    enable_line_actions: false,
-                };
-                paint_sbs_line_pair_with_options(
-                    ui,
-                    &self.palette,
-                    &mut self.caches.syntax_jobs,
-                    &mut self.modals.file_compare.split_ratio,
-                    &opts,
-                    Some(&cell),
-                    Some(&cell),
-                    &mut dummy_act,
-                );
-            }
-        });
-    }
-
-    fn render_file_compare_sbs_rows(
-        &mut self,
-        ui: &mut egui::Ui,
-        scroll_area: egui::ScrollArea,
-        sbs_rows: &[SideBySideRow],
-        lang: SyntaxLanguage,
-        tr: &'static I18n,
-        toggle_block: &mut Option<usize>,
-    ) {
-        let mut dummy_act = None;
-        scroll_area.show_rows(ui, 19.0, sbs_rows.len(), |ui, row_range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for r_idx in row_range {
-                match &sbs_rows[r_idx] {
-                    SideBySideRow::HiddenContext {
-                        block_id, count, ..
-                    } => {
-                        let (rect, resp) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), 19.0),
-                            Sense::click(),
-                        );
-                        ui.painter().rect_filled(
-                            rect,
-                            CornerRadius::ZERO,
-                            diff_hidden_ctx_bg(&self.palette),
-                        );
-                        let label = format!("... {count} {} ...", tr.changes_lines_hidden_prefix);
-                        paint_clipped_text(
-                            ui,
-                            rect.shrink2(Vec2::new(12.0, 0.0)),
-                            Pos2::new(rect.left() + 42.0, rect.center().y),
-                            Align2::LEFT_CENTER,
-                            &label,
-                            FontId::new(11.5, FontFamily::Monospace),
-                            to_color32(self.palette.text_muted),
-                        );
-                        if resp.on_hover_text(tr.changes_expand_hidden_tip).clicked() {
-                            *toggle_block = Some(*block_id);
-                        }
-                    }
-                    SideBySideRow::LinePair {
-                        hunk_index,
-                        is_first_in_group,
-                        is_modified_pair,
-                        left,
-                        right,
-                        ..
-                    } => {
+        let palette_copy = self.palette.clone();
+        crate::widgets::diff_overview_bar::with_diff_overview_bar(
+            ui,
+            "fc_sbs_unchanged_ov",
+            scroll_area,
+            frame_w,
+            body_h,
+            19.0,
+            raw_lines.len(),
+            &[],
+            &palette_copy,
+            |ui, sa| {
+                let out = sa.show_rows(ui, 19.0, raw_lines.len(), |ui, row_range| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for idx in row_range {
+                        let cell = SideBySideCell {
+                            lineno: idx + 1,
+                            text: raw_lines[idx].clone(),
+                            kind: DiffLineKind::Context,
+                            segments: vec![(raw_lines[idx].clone(), false)],
+                            line_idx_in_hunk: 0,
+                            moved_group_id: None,
+                        };
                         let opts = SbsLineRenderOptions {
+                            row_index: idx,
+                            selection_scope_id: egui::Id::new("fc_sbs_sel"),
                             selected_file_staged: false,
-                            hunk_index: *hunk_index,
-                            is_first_in_group: *is_first_in_group,
-                            is_modified_pair: *is_modified_pair,
+                            hunk_index: 0,
+                            is_first_in_group: false,
+                            is_modified_pair: false,
                             h_scroll_x: self.modals.file_compare.h_scroll_x,
                             lang,
                             left_search_matches: &[],
@@ -683,13 +665,121 @@ impl CleverGitApp {
                             &mut self.caches.syntax_jobs,
                             &mut self.modals.file_compare.split_ratio,
                             &opts,
-                            left.as_ref(),
-                            right.as_ref(),
+                            Some(&cell),
+                            Some(&cell),
                             &mut dummy_act,
                         );
                     }
-                }
-            }
-        });
+                });
+                crate::widgets::diff_overview_bar::DiffScrollMetrics::from_output(&out)
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_file_compare_sbs_rows(
+        &mut self,
+        ui: &mut egui::Ui,
+        scroll_area: egui::ScrollArea,
+        frame_w: f32,
+        body_h: f32,
+        sbs_rows: &[SideBySideRow],
+        lang: SyntaxLanguage,
+        tr: &'static I18n,
+        toggle_block: &mut Option<usize>,
+    ) {
+        let mut dummy_act = None;
+        let markers = crate::widgets::diff_overview_bar::build_sbs_overview_markers(sbs_rows);
+        let palette_copy = self.palette.clone();
+        crate::widgets::diff_overview_bar::with_diff_overview_bar(
+            ui,
+            "fc_sbs_diff_ov",
+            scroll_area,
+            frame_w,
+            body_h,
+            19.0,
+            sbs_rows.len(),
+            &markers,
+            &palette_copy,
+            |ui, sa| {
+                let out = sa.show_rows(ui, 19.0, sbs_rows.len(), |ui, row_range| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for r_idx in row_range {
+                        match &sbs_rows[r_idx] {
+                            SideBySideRow::HiddenContext {
+                                block_id, count, ..
+                            } => {
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 19.0),
+                                    Sense::click(),
+                                );
+                                ui.painter().rect_filled(
+                                    rect,
+                                    CornerRadius::ZERO,
+                                    diff_hidden_ctx_bg(&self.palette),
+                                );
+                                let label =
+                                    format!("... {count} {} ...", tr.changes_lines_hidden_prefix);
+                                paint_clipped_text(
+                                    ui,
+                                    rect.shrink2(Vec2::new(12.0, 0.0)),
+                                    Pos2::new(rect.left() + 42.0, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    &label,
+                                    FontId::new(11.5, FontFamily::Monospace),
+                                    to_color32(self.palette.text_muted),
+                                );
+                                if resp.on_hover_text(tr.changes_expand_hidden_tip).clicked() {
+                                    *toggle_block = Some(*block_id);
+                                }
+                            }
+                            SideBySideRow::LinePair {
+                                hunk_index,
+                                is_first_in_group,
+                                is_modified_pair,
+                                left,
+                                right,
+                                ..
+                            } => {
+                                let left_m = if self.modals.file_compare.search.open {
+                                    self.modals.file_compare.search.matches_for_row(r_idx, 0)
+                                } else {
+                                    Vec::new()
+                                };
+                                let right_m = if self.modals.file_compare.search.open {
+                                    self.modals.file_compare.search.matches_for_row(r_idx, 1)
+                                } else {
+                                    Vec::new()
+                                };
+                                let opts = SbsLineRenderOptions {
+                                    row_index: r_idx,
+                                    selection_scope_id: egui::Id::new("fc_sbs_sel"),
+                                    selected_file_staged: false,
+                                    hunk_index: *hunk_index,
+                                    is_first_in_group: *is_first_in_group,
+                                    is_modified_pair: *is_modified_pair,
+                                    h_scroll_x: self.modals.file_compare.h_scroll_x,
+                                    lang,
+                                    left_search_matches: &left_m,
+                                    right_search_matches: &right_m,
+                                    enable_line_actions: false,
+                                };
+                                paint_sbs_line_pair_with_options(
+                                    ui,
+                                    &self.palette,
+                                    &mut self.caches.syntax_jobs,
+                                    &mut self.modals.file_compare.split_ratio,
+                                    &opts,
+                                    left.as_ref(),
+                                    right.as_ref(),
+                                    &mut dummy_act,
+                                );
+                            }
+                        }
+                    }
+                });
+                crate::widgets::diff_overview_bar::DiffScrollMetrics::from_output(&out)
+            },
+        );
     }
 }

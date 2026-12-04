@@ -191,8 +191,7 @@ impl CleverGitApp {
             self.parity.dragging_commit_oid = None;
         }
         if let Some(oid) = pending_select_oid {
-            self.selection.commit_graph_focused = true;
-            self.selection.files_focus_staged = None;
+            self.focus_commit_graph(&ctx);
             self.request_select_commit(&ctx, &oid);
         }
         if let Some(wt_act) = pending_wt_action {
@@ -201,10 +200,9 @@ impl CleverGitApp {
     }
 
     fn handle_commit_graph_keyboard_nav(&mut self, ctx: &egui::Context, visible_indices: &[usize]) {
-        if !self.selection.commit_graph_focused
+        if self.active_keyboard_owner() != crate::state::actions::ActiveKeyboardOwner::CommitGraph
             || ctx.wants_keyboard_input()
-            || (self.config.active_perspective == WindowPerspective::Standard
-                && self.selection.files_focus_staged.is_some())
+            || ctx.memory(|m| m.any_popup_open())
         {
             return;
         }
@@ -216,11 +214,11 @@ impl CleverGitApp {
         if visible_indices.is_empty() {
             return;
         }
-        let (up, down, enter) = ctx.input(|i| {
+        let (up, down, enter) = ctx.input_mut(|i| {
             (
-                i.key_pressed(Key::ArrowUp),
-                i.key_pressed(Key::ArrowDown),
-                i.key_pressed(Key::Enter),
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
+                i.consume_key(egui::Modifiers::NONE, Key::Enter),
             )
         });
         if up || down {

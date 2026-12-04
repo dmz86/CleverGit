@@ -1,3 +1,4 @@
+use cg_core::WindowPerspective;
 use cg_diff::IgnoreWhitespace;
 use cg_git::CloneAuth;
 use cg_providers::HostingIntegration;
@@ -7,6 +8,17 @@ use crate::app::CleverGitApp;
 use crate::state::actions_confirm::{confirm_action_dialog_copy, confirm_action_to_local_op};
 use crate::state::{ConfirmDialogState, PendingConfirmAction};
 use crate::worker::{LocalGitOp, MutationPostHint, RemoteGitOp};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActiveKeyboardOwner {
+    None,
+    BranchesTree,
+    Files(bool),
+    CommitGraph,
+    Journal,
+    CommitChangedFiles,
+    DeepGitBlame,
+}
 
 impl CleverGitApp {
     pub(crate) fn request_confirmation(&mut self, action: PendingConfirmAction) {
@@ -191,6 +203,7 @@ impl CleverGitApp {
         if file_changed {
             self.selection.expanded_diff_blocks.clear();
             self.selection.diff_h_scroll_x = 0.0;
+            crate::widgets::diff_text_selection::clear_diff_selection(ctx);
         }
         self.selection.selected_file_path = Some(path.to_string());
         self.selection.selected_file_staged = staged;
@@ -567,5 +580,119 @@ impl CleverGitApp {
         self.modals.toast_is_error = false;
         self.jobs
             .dispatch_remote_op(ctx, RemoteGitOp::Gc { repo }, tr.hdr_git_gc);
+    }
+
+    pub(crate) fn clear_all_tile_list_focus(&mut self) {
+        self.layout_state.branch_tree_focused = false;
+        self.selection.files_focus_staged = None;
+        self.selection.commit_graph_focused = false;
+        self.selection.journal_focused = false;
+        self.selection.commit_files_focused = false;
+        self.selection.deepgit_blame_focused = false;
+    }
+
+    fn surrender_non_text_egui_focus(ctx: &egui::Context) {
+        if !ctx.wants_keyboard_input() {
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
+    }
+
+    pub(crate) fn pointer_pressed_in_rect(ctx: &egui::Context, rect: egui::Rect) -> bool {
+        if ctx.memory(|m| m.any_popup_open()) {
+            return false;
+        }
+        ctx.input(|i| {
+            let pressed = i.pointer.button_pressed(egui::PointerButton::Primary)
+                || i.pointer.button_pressed(egui::PointerButton::Secondary);
+            pressed && i.pointer.interact_pos().is_some_and(|p| rect.contains(p))
+        })
+    }
+
+    pub(crate) fn focus_branch_tree(&mut self, ctx: &egui::Context, row_idx: Option<usize>) {
+        self.clear_all_tile_list_focus();
+        self.layout_state.branch_tree_focused = true;
+        if let Some(idx) = row_idx {
+            self.layout_state.branch_tree_cursor = Some(idx);
+        }
+        Self::surrender_non_text_egui_focus(ctx);
+    }
+
+    pub(crate) fn focus_files_table(&mut self, ctx: &egui::Context, is_staged: bool) {
+        self.clear_all_tile_list_focus();
+        self.selection.files_focus_staged = Some(is_staged);
+        Self::surrender_non_text_egui_focus(ctx);
+    }
+
+    pub(crate) fn focus_commit_graph(&mut self, ctx: &egui::Context) {
+        self.clear_all_tile_list_focus();
+        self.selection.commit_graph_focused = true;
+        Self::surrender_non_text_egui_focus(ctx);
+    }
+
+    pub(crate) fn focus_journal(&mut self, ctx: &egui::Context) {
+        self.clear_all_tile_list_focus();
+        self.selection.journal_focused = true;
+        Self::surrender_non_text_egui_focus(ctx);
+    }
+
+    pub(crate) fn focus_commit_changed_files(&mut self, ctx: &egui::Context) {
+        self.clear_all_tile_list_focus();
+        self.selection.commit_files_focused = true;
+        Self::surrender_non_text_egui_focus(ctx);
+    }
+
+    pub(crate) fn focus_deepgit_blame(&mut self, ctx: &egui::Context) {
+        self.clear_all_tile_list_focus();
+        self.selection.deepgit_blame_focused = true;
+        Self::surrender_non_text_egui_focus(ctx);
+    }
+
+    pub(crate) fn active_keyboard_owner(&self) -> ActiveKeyboardOwner {
+        match self.config.active_perspective {
+            WindowPerspective::WorkingTree | WindowPerspective::Standard => {
+                if self.layout_state.branch_tree_focused {
+                    ActiveKeyboardOwner::BranchesTree
+                } else if let Some(st) = self.selection.files_focus_staged {
+                    ActiveKeyboardOwner::Files(st)
+                } else if self.selection.journal_focused {
+                    ActiveKeyboardOwner::Journal
+                } else if self.selection.commit_graph_focused {
+                    ActiveKeyboardOwner::CommitGraph
+                } else {
+                    ActiveKeyboardOwner::None
+                }
+            }
+            WindowPerspective::LogGraph => {
+                if self.layout_state.branch_tree_focused {
+                    ActiveKeyboardOwner::BranchesTree
+                } else if self.selection.commit_files_focused {
+                    ActiveKeyboardOwner::CommitChangedFiles
+                } else if self.selection.commit_graph_focused {
+                    ActiveKeyboardOwner::CommitGraph
+                } else {
+                    ActiveKeyboardOwner::None
+                }
+            }
+            WindowPerspective::DeepGit => {
+                if self.layout_state.branch_tree_focused {
+                    ActiveKeyboardOwner::BranchesTree
+                } else if self.selection.deepgit_blame_focused {
+                    ActiveKeyboardOwner::DeepGitBlame
+                } else {
+                    ActiveKeyboardOwner::None
+                }
+            }
+            _ => {
+                if self.layout_state.branch_tree_focused {
+                    ActiveKeyboardOwner::BranchesTree
+                } else {
+                    ActiveKeyboardOwner::None
+                }
+            }
+        }
     }
 }
